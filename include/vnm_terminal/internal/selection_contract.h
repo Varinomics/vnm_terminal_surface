@@ -28,13 +28,6 @@ enum class Terminal_selection_result_code
     INVALID_RANGE,
 };
 
-enum class Terminal_osc52_policy
-{
-    DENY,
-    REQUEST,
-    ALLOW,
-};
-
 enum class Terminal_selection_internal_state
 {
     NONE,

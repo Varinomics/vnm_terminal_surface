@@ -122,21 +122,6 @@ inline QSizeF shaping_cell_size_from_metrics(terminal_cell_metrics_t metrics)
     return QSizeF(metrics.width, metrics.height);
 }
 
-inline Terminal_shaped_presentation_mode shaped_presentation_from_width(
-    Terminal_unicode_presentation presentation)
-{
-    switch (presentation) {
-        case Terminal_unicode_presentation::TEXT:
-            return Terminal_shaped_presentation_mode::TEXT;
-        case Terminal_unicode_presentation::EMOJI:
-            return Terminal_shaped_presentation_mode::EMOJI;
-        case Terminal_unicode_presentation::DEFAULT:
-            return Terminal_shaped_presentation_mode::DEFAULT_TEXT;
-    }
-
-    return Terminal_shaped_presentation_mode::DEFAULT_TEXT;
-}
-
 inline Terminal_unicode_presentation unicode_presentation_from_shaped(
     Terminal_shaped_presentation_mode presentation)
 {
