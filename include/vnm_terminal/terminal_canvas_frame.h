@@ -9,10 +9,12 @@
 #include <QString>
 #include <QStringView>
 #include <QtGlobal>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace vnm_terminal {
@@ -134,6 +136,45 @@ struct terminal_canvas_content_extent_t
     bool operator==(const terminal_canvas_content_extent_t&) const = default;
 };
 
+// The caller supplies a positive row count and -1 for a hidden cursor.
+inline int terminal_canvas_content_bottom_row_exclusive(
+    int rows, int occupied_bottom, int cursor_row)
+{
+    const int cursor_bottom = cursor_row >= 0 && cursor_row < rows
+        ? cursor_row + 1
+        : 0;
+    return std::clamp(
+        std::max({1, occupied_bottom, cursor_bottom}),
+        1,
+        rows);
+}
+
+// Unknown nonzero versions remain opaque. Geometry, cell order, and cursor
+// admission belong to the enclosing frame's validator.
+inline bool terminal_canvas_content_extent_is_valid(
+    const terminal_canvas_content_extent_t& extent,
+    int                                    rows,
+    int                                    occupied_bottom,
+    int                                    cursor_row)
+{
+    if (extent.record_version == 0U || rows <= 0) {
+        return false;
+    }
+    if (extent.record_version != k_terminal_canvas_content_extent_version) {
+        return true;
+    }
+    return
+        extent.content_bottom_row_exclusive ==
+            terminal_canvas_content_bottom_row_exclusive(rows, occupied_bottom, cursor_row) &&
+        extent.scrollback_rows >= 0 && extent.offset_from_tail >= 0 &&
+        extent.offset_from_tail <= extent.scrollback_rows &&
+        extent.scrollback_rows <= std::numeric_limits<int>::max() - (rows - 1) &&
+        static_cast<std::uint8_t>(extent.active_buffer) <=
+            static_cast<std::uint8_t>(Terminal_canvas_buffer::ALTERNATE_BUFFER) &&
+        (extent.active_buffer != Terminal_canvas_buffer::ALTERNATE_BUFFER ||
+            (extent.scrollback_rows == 0 && extent.offset_from_tail == 0));
+}
+
 enum class Terminal_canvas_style_attribute : std::uint16_t
 {
     BOLD      = 1U << 0U,
@@ -183,6 +224,32 @@ struct Terminal_canvas_color_references
 
     bool operator==(const Terminal_canvas_color_references&) const = default;
 };
+
+// A span keeps the record contract independent of the transport's container.
+// Unknown nonzero versions still obey the enclosing frame's resource limit.
+inline bool terminal_canvas_color_references_are_valid(
+    std::uint16_t                                         record_version,
+    std::span<const terminal_canvas_style_color_refs_t>    styles,
+    std::size_t                                           frame_style_count,
+    std::size_t                                           style_limit)
+{
+    if (record_version == 0U || styles.size() > style_limit) {
+        return false;
+    }
+    if (record_version != k_terminal_canvas_color_references_version) {
+        return true;
+    }
+    if (styles.size() != frame_style_count || styles.empty() ||
+        styles.front().foreground != k_terminal_canvas_color_default ||
+        styles.front().background != k_terminal_canvas_color_default)
+    {
+        return false;
+    }
+    return std::all_of(styles.begin(), styles.end(), [](const auto& refs) {
+        return refs.foreground <= k_terminal_canvas_color_rgba &&
+            refs.background <= k_terminal_canvas_color_rgba;
+    });
+}
 
 // A wide palette needs one style per exported cell plus the reserved default.
 // Its marker and complete known color references belong to the same frame;

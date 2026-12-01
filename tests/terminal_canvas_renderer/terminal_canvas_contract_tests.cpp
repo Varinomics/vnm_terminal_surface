@@ -11,6 +11,7 @@
 #include <QMetaObject>
 #include <QPointer>
 #include <QTimer>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -569,6 +570,57 @@ bool test_content_extent_properties_and_atomic_lifecycle()
     return ok;
 }
 
+bool test_shared_record_validation_preserves_version_boundaries()
+{
+    namespace terminal = vnm_terminal;
+    bool ok = true;
+    terminal::terminal_canvas_content_extent_t extent;
+    extent.record_version = terminal::k_terminal_canvas_content_extent_version + 1U;
+    extent.content_bottom_row_exclusive = -4;
+    extent.scrollback_rows = -5;
+    extent.offset_from_tail = 99;
+    extent.active_buffer = static_cast<terminal::Terminal_canvas_buffer>(0xffU);
+    ok &= check(terminal::terminal_canvas_content_extent_is_valid(extent, 2, 0, -1),
+        "unknown nonzero extent versions remain opaque to wire validators");
+    extent.record_version = 0U;
+    ok &= check(!terminal::terminal_canvas_content_extent_is_valid(extent, 2, 0, -1),
+        "zero is not an admitted wire record version");
+    extent = {};
+    ok &= check(!terminal::terminal_canvas_content_extent_is_valid(extent, 0, 0, -1),
+        "an extent cannot be validated against an empty frame");
+
+    std::array<terminal::terminal_canvas_style_color_refs_t, 2> colors{{
+        {}, {255U, terminal::k_terminal_canvas_color_rgba},
+    }};
+    const auto known_version = terminal::k_terminal_canvas_color_references_version;
+    ok &= check(terminal::terminal_canvas_color_references_are_valid(
+            known_version, colors, 2U, 2U),
+        "known color records retain palette and RGBA selectors");
+    ok &= check(!terminal::terminal_canvas_color_references_are_valid(0U, colors, 2U, 2U),
+        "zero color record versions are not admitted");
+    colors[0].foreground = 0U;
+    ok &= check(!terminal::terminal_canvas_color_references_are_valid(
+            known_version, colors, 2U, 2U),
+        "the first known color record remains the reserved default style");
+    colors[0] = {};
+    colors[1].background = terminal::k_terminal_canvas_color_rgba + 1U;
+    ok &= check(!terminal::terminal_canvas_color_references_are_valid(
+            known_version, colors, 2U, 2U),
+        "known color records reject unsupported selectors");
+    const auto unknown_version = static_cast<std::uint16_t>(known_version + 1U);
+    ok &= check(terminal::terminal_canvas_color_references_are_valid(
+            unknown_version, colors, 1U, 2U),
+        "unknown color records do not interpret selectors or style correspondence");
+    ok &= check(!terminal::terminal_canvas_color_references_are_valid(
+            unknown_version, colors, 1U, 1U),
+        "unknown color records still obey the enclosing frame resource limit");
+    ok &= check(terminal::terminal_canvas_color_references_are_valid(
+            unknown_version, {}, 0U, 0U) &&
+            !terminal::terminal_canvas_color_references_are_valid(known_version, {}, 0U, 0U),
+        "only unknown versions may omit the reserved default color style");
+    return ok;
+}
+
 bool test_image_records_are_atomic_and_capability_local()
 {
     bool ok = true;
@@ -743,6 +795,7 @@ int main(int argc, char** argv)
     ok &= test_projected_coverage_colors_and_optional_selector_admission();
     ok &= test_wide_styles_require_coherent_admission_and_color_references();
     ok &= test_content_extent_properties_and_atomic_lifecycle();
+    ok &= test_shared_record_validation_preserves_version_boundaries();
     ok &= test_image_records_are_atomic_and_capability_local();
     ok &= test_cursor_blink_phase_and_lifecycle();
     return ok ? 0 : 1;

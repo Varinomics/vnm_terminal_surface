@@ -8,7 +8,6 @@
 #include "vnm_terminal/internal/qt_grid_metrics_provider.h"
 #include "vnm_terminal/internal/qt_window_metrics.h"
 #include "vnm_terminal/internal/render_snapshot.h"
-#include "vnm_terminal/internal/terminal_canvas_content_extent.h"
 #include "vnm_terminal/internal/terminal_content_tail_projection.h"
 #include "vnm_terminal/internal/terminal_style.h"
 #include "vnm_terminal/internal/terminal_touch_controller.h"
@@ -97,35 +96,11 @@ bool supported_content_extent_is_valid(
 {
     const vnm_terminal::terminal_canvas_content_extent_t* const extent =
         supported_content_extent(&frame);
-    if (extent == nullptr) {
-        return true;
-    }
-
-    switch (extent->active_buffer) {
-        case vnm_terminal::Terminal_canvas_buffer::PRIMARY_BUFFER:
-            break;
-        case vnm_terminal::Terminal_canvas_buffer::ALTERNATE_BUFFER:
-            if (extent->scrollback_rows != 0 || extent->offset_from_tail != 0) {
-                return false;
-            }
-            break;
-        default:
-            return false;
-    }
-
-    return
-        extent->content_bottom_row_exclusive >= 1 &&
-        extent->content_bottom_row_exclusive <= frame.rows &&
-        extent->scrollback_rows >= 0 &&
-        extent->scrollback_rows <=
-            std::numeric_limits<int>::max() - (frame.rows - 1) &&
-        extent->offset_from_tail >= 0 &&
-        extent->offset_from_tail <= extent->scrollback_rows &&
-        extent->content_bottom_row_exclusive ==
-            term::terminal_canvas_content_bottom_row_exclusive(
-                frame.rows,
-                frame.cells.empty() ? 0 : frame.cells.back().row + 1,
-                frame.cursor.visible ? frame.cursor.row : -1);
+    return extent == nullptr ||
+        vnm_terminal::terminal_canvas_content_extent_is_valid(
+            *extent, frame.rows,
+            frame.cells.empty() ? 0 : frame.cells.back().row + 1,
+            frame.cursor.visible ? frame.cursor.row : -1);
 }
 
 // A known presentation record of a frame whose content extent says where its
