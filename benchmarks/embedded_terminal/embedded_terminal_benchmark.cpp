@@ -96,7 +96,7 @@ constexpr int k_surface_session_write_high_water_bytes        = 64 * 1024;
 constexpr int k_surface_session_resize_boundary_width_delta   = 16;
 constexpr int k_surface_session_geometry_boundary_height_delta = 16;
 
-constexpr int k_schema_version              = 28;
+constexpr int k_schema_version              = 29;
 constexpr int k_profile_schema_version      = 4;
 constexpr int k_profile_text_format         = 2;
 constexpr int k_flat_rect_vertices_per_rect = 6;
@@ -211,13 +211,7 @@ struct lifecycle_delta_t
     std::uint64_t          render_node_deletions_in_paint_delta  = 0U;
     std::uint64_t          render_root_nodes_created_delta       = 0U;
     std::uint64_t          render_root_nodes_destroyed_delta     = 0U;
-    std::uint64_t          render_text_resources_created_delta   = 0U;
-    std::uint64_t          render_text_resources_destroyed_delta = 0U;
-    std::uint64_t          render_rect_resources_created_delta   = 0U;
-    std::uint64_t          render_rect_resources_destroyed_delta = 0U;
     std::uint64_t          live_root_nodes                       = 0U;
-    std::uint64_t          live_text_resources                   = 0U;
-    std::uint64_t          live_rect_resources                   = 0U;
 };
 
 struct App_options
@@ -3011,15 +3005,7 @@ lifecycle_delta_t lifecycle_delta(
             before.render_node_deletions_in_paint,
         after.render_root_nodes_created     - before.render_root_nodes_created,
         after.render_root_nodes_destroyed   - before.render_root_nodes_destroyed,
-        after.render_text_resources_created - before.render_text_resources_created,
-        after.render_text_resources_destroyed -
-            before.render_text_resources_destroyed,
-        after.render_rect_resources_created - before.render_rect_resources_created,
-        after.render_rect_resources_destroyed -
-            before.render_rect_resources_destroyed,
         after.render_root_nodes_created - after.render_root_nodes_destroyed,
-        after.render_text_resources_created - after.render_text_resources_destroyed,
-        after.render_rect_resources_created - after.render_rect_resources_destroyed,
     };
 }
 
@@ -3063,18 +3049,6 @@ QString primary_pressure(const Scenario_result& result)
 
     if (result.bridge_delta.coalesced_requests > 0U) {
         return QStringLiteral("render_update_coalescing");
-    }
-
-    if (result.lifecycle_delta.render_text_resources_created_delta   > 0U ||
-        result.lifecycle_delta.render_text_resources_destroyed_delta > 0U)
-    {
-        return QStringLiteral("text_resource_lifecycle");
-    }
-
-    if (result.lifecycle_delta.render_rect_resources_created_delta   > 0U ||
-        result.lifecycle_delta.render_rect_resources_destroyed_delta > 0U)
-    {
-        return QStringLiteral("rect_resource_lifecycle");
     }
 
     if (result.completed_frames > 0) {
@@ -4873,25 +4847,7 @@ QJsonObject lifecycle_delta_json(const lifecycle_delta_t& delta)
     object.insert(
         QStringLiteral("render_root_nodes_destroyed_delta"),
         static_cast<qint64>(delta.render_root_nodes_destroyed_delta));
-    object.insert(
-        QStringLiteral("render_text_resources_created_delta"),
-        static_cast<qint64>(delta.render_text_resources_created_delta));
-    object.insert(
-        QStringLiteral("render_text_resources_destroyed_delta"),
-        static_cast<qint64>(delta.render_text_resources_destroyed_delta));
-    object.insert(
-        QStringLiteral("render_rect_resources_created_delta"),
-        static_cast<qint64>(delta.render_rect_resources_created_delta));
-    object.insert(
-        QStringLiteral("render_rect_resources_destroyed_delta"),
-        static_cast<qint64>(delta.render_rect_resources_destroyed_delta));
     object.insert(QStringLiteral("live_root_nodes"), static_cast<qint64>(delta.live_root_nodes));
-    object.insert(
-        QStringLiteral("live_text_resources"),
-        static_cast<qint64>(delta.live_text_resources));
-    object.insert(
-        QStringLiteral("live_rect_resources"),
-        static_cast<qint64>(delta.live_rect_resources));
     return object;
 }
 
@@ -5830,13 +5786,7 @@ bool validate_lifecycle_json(const QJsonObject& object, QString* out_error)
         QStringLiteral("render_node_deletions_in_paint_delta"),
         QStringLiteral("render_root_nodes_created_delta"),
         QStringLiteral("render_root_nodes_destroyed_delta"),
-        QStringLiteral("render_text_resources_created_delta"),
-        QStringLiteral("render_text_resources_destroyed_delta"),
-        QStringLiteral("render_rect_resources_created_delta"),
-        QStringLiteral("render_rect_resources_destroyed_delta"),
         QStringLiteral("live_root_nodes"),
-        QStringLiteral("live_text_resources"),
-        QStringLiteral("live_rect_resources"),
     };
     for (const QString& lifecycle_key : lifecycle_keys) {
         if (!validate_nonnegative_integer_json_field(
