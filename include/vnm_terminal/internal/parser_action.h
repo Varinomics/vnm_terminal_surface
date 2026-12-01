@@ -833,9 +833,4 @@ inline Parser_action make_unsupported_sequence_diagnostic(
     };
 }
 
-inline bool is_diagnostic_action(const Parser_action& action)
-{
-    return parser_action_kind(action) == Parser_action_kind::DIAGNOSTIC;
-}
-
 }

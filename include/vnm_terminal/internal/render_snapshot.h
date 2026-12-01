@@ -131,17 +131,6 @@ inline QString retained_line_provenance_source_name(
     return QStringLiteral("unknown");
 }
 
-inline bool render_snapshot_materialization_reason_is_valid(
-    Terminal_render_snapshot_materialization_reason reason)
-{
-    switch (reason) {
-        case Terminal_render_snapshot_materialization_reason::GEOMETRY_DERIVED_SNAPSHOT:
-            return true;
-    }
-
-    return false;
-}
-
 enum class Terminal_synchronized_output_scroll_policy
 {
     DEFER_UNTIL_CONTENT_PUBLICATION,
