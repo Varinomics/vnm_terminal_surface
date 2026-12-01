@@ -349,10 +349,10 @@ and `--require-requested-grid`.
 Profile flags such as `--profile`, `--profile-json`, and `--profile-text`
 require a `VNM_TERMINAL_ENABLE_PROFILING=ON` build.
 
-Benchmark JSON uses `schema_version` 28. Profile JSON uses
+Benchmark JSON uses `schema_version` 29. Profile JSON uses
 `profile_schema_version` 4, `time_unit` `ns`, and
 `thread_semantics` `separate_thread_trees`, with separate GUI and render thread
-trees. Schema 28 includes sparse dirty-row sweep metadata
+trees. Schema 29 includes sparse dirty-row sweep metadata
 `sparse_dirty_row_sweep_applicable`, `configured_sparse_dirty_rows`, and
 `configured_sparse_dirty_row_stride`; per-scenario requested and actual grid
 metadata through `requested_rows`, `requested_columns`, `rows`, `columns`,
@@ -361,7 +361,7 @@ metadata through `requested_rows`, `requested_columns`, `rows`, `columns`,
 atlas renderer evidence. It includes measured atlas elapsed evidence through
 `atlas_prepare_elapsed_ns_delta` and
 `atlas_render_elapsed_ns_delta`, computed between the post-warmup baseline and
-the final measured report. Schema 28 also includes measured atlas sparse-row
+the final measured report. Schema 29 also includes measured atlas sparse-row
 evidence through `atlas_frame_dirty_rows_total` and
 `atlas_frame_full_dirty_rows_total`. Sparse dirty-row validation requires
 measured atlas dirty-row evidence to cover the requested dirty rows. Full
@@ -369,7 +369,20 @@ repaint is rejected, and at most one cursor carry-over row is allowed per
 measured frame. Profiling builds also require the profile dirty-row counts to
 satisfy the same bounds.
 
-The schema 28 `session_profile_stats.consumer_materialization_counters` object
+Schema 29 changes the mandatory `lifecycle_delta` object to retain only surface
+lifecycle and root-node counts. It retires `render_text_resources_created_delta`,
+`render_text_resources_destroyed_delta`, `render_rect_resources_created_delta`,
+`render_rect_resources_destroyed_delta`, `live_text_resources`, and
+`live_rect_resources`, along with the `text_resource_lifecycle` and
+`rect_resource_lifecycle` pressure classifications. The atlas renderer did not
+produce these resource counters; their zeros do not establish an absence of
+resource churn. Stored results keep their original schema version and values,
+and must not be relabeled as schema 29. The validator accepts the schema emitted
+by this executable; readers of historical results must use the recorded schema
+and producer revision. Atlas renderer evidence remains separate from these
+surface lifecycle counts.
+
+The schema 29 `session_profile_stats.consumer_materialization_counters` object
 has exactly `available=true`,
 `schema_semantics="geometry_derived_snapshot_materialization_counters"`,
 `owner_semantics="terminal_session_profile_stats"`, and numeric counters

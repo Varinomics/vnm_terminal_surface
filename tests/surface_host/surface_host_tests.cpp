@@ -581,25 +581,23 @@ std::uint64_t live_root_node_count(
     return stats.render_root_nodes_created - stats.render_root_nodes_destroyed;
 }
 
-bool has_valid_lifecycle_resource_counts(
+bool has_valid_root_node_counts(
     const term::terminal_renderer_lifecycle_stats_t& stats)
 {
-    return
-        stats.render_root_nodes_created     >= stats.render_root_nodes_destroyed &&
-        stats.render_text_resources_created >= stats.render_text_resources_destroyed;
+    return stats.render_root_nodes_created >= stats.render_root_nodes_destroyed;
 }
 
 bool has_live_render_tree(const term::terminal_renderer_lifecycle_stats_t& stats)
 {
     return
-        has_valid_lifecycle_resource_counts(stats) &&
+        has_valid_root_node_counts(stats) &&
         live_root_node_count(stats) == 1U;
 }
 
 bool has_no_live_render_resources(const term::terminal_renderer_lifecycle_stats_t& stats)
 {
     return
-        has_valid_lifecycle_resource_counts(stats) &&
+        has_valid_root_node_counts(stats) &&
         live_root_node_count(stats) == 0U;
 }
 
@@ -9604,8 +9602,8 @@ bool test_late_lifecycle_recorder_does_not_inherit_released_render_node()
             stats.render_root_nodes_destroyed == 0U &&
             stats.render_node_deletions_in_paint == 0U,
         "late lifecycle recorder does not inherit a released render node");
-    ok &= check(has_valid_lifecycle_resource_counts(stats),
-        "late lifecycle recorder starts with balanced resource counts");
+    ok &= check(has_valid_root_node_counts(stats),
+        "late lifecycle recorder starts with balanced root-node counts");
     return ok;
 }
 

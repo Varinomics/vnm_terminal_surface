@@ -16,10 +16,6 @@ struct terminal_renderer_lifecycle_stats_t
     std::uint64_t render_node_deletions_in_paint       = 0U;
     std::uint64_t render_root_nodes_created            = 0U;
     std::uint64_t render_root_nodes_destroyed          = 0U;
-    std::uint64_t render_text_resources_created        = 0U;
-    std::uint64_t render_text_resources_destroyed      = 0U;
-    std::uint64_t render_rect_resources_created        = 0U;
-    std::uint64_t render_rect_resources_destroyed      = 0U;
 };
 
 class Terminal_renderer_lifecycle_recorder final
@@ -63,26 +59,6 @@ public:
     void record_root_node_destroyed()
     {
         increment(&terminal_renderer_lifecycle_stats_t::render_root_nodes_destroyed);
-    }
-
-    void record_text_resource_created()
-    {
-        increment(&terminal_renderer_lifecycle_stats_t::render_text_resources_created);
-    }
-
-    void record_text_resource_destroyed()
-    {
-        increment(&terminal_renderer_lifecycle_stats_t::render_text_resources_destroyed);
-    }
-
-    void record_rect_resource_created()
-    {
-        increment(&terminal_renderer_lifecycle_stats_t::render_rect_resources_created);
-    }
-
-    void record_rect_resource_destroyed()
-    {
-        increment(&terminal_renderer_lifecycle_stats_t::render_rect_resources_destroyed);
     }
 
     terminal_renderer_lifecycle_stats_t snapshot() const;
