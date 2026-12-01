@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "id": "comment-7305007442",
+  "repository_id": 1245772346,
+  "kind": "import-review",
+  "pull_request": 64,
+  "github_id": 20025756,
+  "login": "imakris",
+  "created_at": "2026-12-01T08:12:10Z",
+  "comment_id": 7305007442,
+  "comment_node_id": "IC_kwDOSkD6Os8AAAABs2mRUg",
+  "comment_url": "https://github.com/Varinomics/vnm_terminal_surface/pull/64#issuecomment-7305007442",
+  "assent_text": "/cla review imports 250d349dd07fcdfebaaec72725b2b03fdf098a2a",
+  "event": {
+    "name": "issue_comment",
+    "action": "created",
+    "actor_id": 20025756,
+    "run_id": "46604801811",
+    "run_attempt": "1",
+    "workflow_ref": "Varinomics/vnm_terminal_surface/.github/workflows/contribution-coverage.yml@refs/heads/master"
+  },
+  "authorized_authors": [],
+  "head_sha": "250d349dd07fcdfebaaec72725b2b03fdf098a2a"
+}
