@@ -139,11 +139,6 @@ public:
 
     Terminal_session_result write_user_bytes(
         QByteArray                 bytes);
-    // Writes already-encoded user input without draining backend callbacks.
-    // Callers must choose bytes from already-published state and must avoid
-    // this route when pending backend callbacks make protocol state unsafe.
-    Terminal_session_result write_user_bytes_without_backend_drain(
-        QByteArray                 bytes);
     // Writes already-encoded user input without draining backend callbacks
     // only when no backend callback events are queued or active under the
     // session lock. Returns std::nullopt without writing when callback ingress

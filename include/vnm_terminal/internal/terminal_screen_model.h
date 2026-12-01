@@ -1153,7 +1153,6 @@ private:
         Terminal_retained_line_provenance_source source =
             Terminal_retained_line_provenance_source::TERMINAL_STORAGE);
     void replace_visible_retained_line_ids();
-    void rebase_visible_retained_line_ids_preserving_content();
     void replace_row_with_erased_retained_line(Terminal_screen_row& row);
     int primary_content_bottom_row_exclusive() const;
     Terminal_render_snapshot render_snapshot_with_row_count(
@@ -1695,7 +1694,6 @@ private:
     int primary_backing_active_grid_first_row() const;
     bool active_grid_row_is_valid(active_grid_row_t row) const;
     bool primary_backing_row_is_valid(primary_backing_row_t row) const;
-    bool viewport_row_is_valid(viewport_row_t row) const;
     const std::vector<Terminal_screen_row>& primary_active_grid_rows() const;
     const std::vector<Terminal_screen_row>& alternate_active_grid_rows() const;
     primary_backing_row_t primary_backing_row_from_active(active_grid_row_t row) const;
