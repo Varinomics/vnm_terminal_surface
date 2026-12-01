@@ -7,8 +7,6 @@
 #include <QColor>
 #include <QVariantList>
 
-#include <algorithm>
-
 namespace vnm_terminal {
 
 QStringList terminal_canvas_color_scheme_names()
@@ -58,18 +56,10 @@ bool style_color_references_available(
     const std::vector<Terminal_canvas_style>& styles,
     const std::optional<Terminal_canvas_color_references>& references)
 {
-    if (!references ||
-        references->record_version != k_terminal_canvas_color_references_version ||
-        styles.empty() || references->styles.size() != styles.size() ||
-        references->styles.front().foreground != k_terminal_canvas_color_default ||
-        references->styles.front().background != k_terminal_canvas_color_default)
-    {
-        return false;
-    }
-    return std::all_of(references->styles.begin(), references->styles.end(), [](const auto& refs) {
-        return refs.foreground <= k_terminal_canvas_color_rgba &&
-            refs.background <= k_terminal_canvas_color_rgba;
-    });
+    return references &&
+        references->record_version == k_terminal_canvas_color_references_version &&
+        terminal_canvas_color_references_are_valid(
+            references->record_version, references->styles, styles.size(), styles.size());
 }
 
 bool has_available_coverage(const Terminal_canvas_frame& frame)

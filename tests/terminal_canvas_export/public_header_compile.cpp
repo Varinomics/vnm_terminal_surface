@@ -21,6 +21,7 @@ bool terminal_canvas_public_header_contract()
         std::optional<vnm_terminal::Terminal_canvas_wide_styles>>);
 
     const vnm_terminal::terminal_canvas_content_extent_t extent;
+    const vnm_terminal::terminal_canvas_style_color_refs_t color_refs;
     return
         vnm_terminal::k_terminal_canvas_frame_api_version == 4U &&
         vnm_terminal::k_terminal_canvas_content_extent_version == 2U &&
@@ -31,6 +32,11 @@ bool terminal_canvas_public_header_contract()
         extent.content_bottom_row_exclusive == 1 &&
         extent.scrollback_rows == 0 &&
         extent.offset_from_tail == 0 &&
+        vnm_terminal::terminal_canvas_content_bottom_row_exclusive(2, 0, 1) == 2 &&
+        vnm_terminal::terminal_canvas_content_extent_is_valid(extent, 2, 0, -1) &&
+        vnm_terminal::terminal_canvas_color_references_are_valid(
+            vnm_terminal::k_terminal_canvas_color_references_version,
+            {&color_refs, 1U}, 1U, vnm_terminal::k_terminal_canvas_max_styles) &&
         vnm_terminal::k_terminal_canvas_max_rows == 32'768 &&
         vnm_terminal::k_terminal_canvas_max_columns == 32'768 &&
         vnm_terminal::k_terminal_canvas_max_cells         == 32'768U &&

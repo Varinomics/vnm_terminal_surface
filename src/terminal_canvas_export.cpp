@@ -4,7 +4,6 @@
 #include "vnm_terminal/internal/metrics_contract.h"
 #include "vnm_terminal/internal/qt_window_metrics.h"
 #include "vnm_terminal/internal/terminal_ascii_cell_text.h"
-#include "vnm_terminal/internal/terminal_canvas_content_extent.h"
 #include "vnm_terminal/internal/terminal_content_tail_projection.h"
 #include "vnm_terminal/internal/terminal_style.h"
 #include "vnm_terminal/internal/vnm_terminal_font.h"
@@ -227,7 +226,7 @@ vnm_terminal::Terminal_canvas_export_result export_snapshot_frame(
 
     terminal_canvas_content_extent_t content_extent;
     content_extent.content_bottom_row_exclusive =
-        term::terminal_canvas_content_bottom_row_exclusive(
+        terminal_canvas_content_bottom_row_exclusive(
             snapshot->grid_size.rows,
             occupied_bottom,
             snapshot->cursor.visible ? snapshot->cursor.position.row : -1);

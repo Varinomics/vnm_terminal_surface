@@ -215,7 +215,6 @@ set(vnm_terminal_surface_renderer_sources
     include/vnm_terminal/internal/qt_window_metrics.h
     include/vnm_terminal/internal/render_snapshot.h
     include/vnm_terminal/internal/selection_contract.h
-    include/vnm_terminal/internal/terminal_canvas_content_extent.h
     include/vnm_terminal/internal/terminal_graphic_geometry.h
     include/vnm_terminal/internal/terminal_hyperlink.h
     include/vnm_terminal/internal/terminal_render_cell_text.h
@@ -346,7 +345,6 @@ add_library(vnm_terminal_surface STATIC
     include/vnm_terminal/internal/terminal_history_row_record_codec.h
     include/vnm_terminal/internal/sixel_decoder.h
     include/vnm_terminal/internal/terminal_byte_stream_parser.h
-    include/vnm_terminal/internal/terminal_canvas_content_extent.h
     include/vnm_terminal/internal/terminal_input_mode.h
     include/vnm_terminal/internal/terminal_input_encoder.h
     include/vnm_terminal/internal/terminal_public_projection.h

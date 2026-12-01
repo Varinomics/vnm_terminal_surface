@@ -2,8 +2,8 @@
 
 #include "vnm_terminal/internal/hierarchical_profiler.h"
 #include "vnm_terminal/internal/render_snapshot.h"
-#include "vnm_terminal/internal/terminal_canvas_content_extent.h"
 #include "vnm_terminal/internal/terminal_history_row_record_codec.h"
+#include "vnm_terminal/terminal_canvas_frame.h"
 
 #include <QByteArray>
 #include <QChar>
