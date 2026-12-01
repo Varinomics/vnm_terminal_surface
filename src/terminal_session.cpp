@@ -2255,20 +2255,6 @@ Terminal_session_result Terminal_session::write_user_bytes(QByteArray bytes)
         Backend_callback_drain_policy::KEEP_CALLBACKS_QUEUED);
 }
 
-Terminal_session_result Terminal_session::write_user_bytes_without_backend_drain(
-    QByteArray bytes)
-{
-    std::lock_guard<std::recursive_mutex> lock(m_mutex);
-    if (const auto unsettled = reject_unsettled_input_frontier()) {
-        return *unsettled;
-    }
-
-    return write_user_bytes_locked(
-        std::move(bytes),
-        User_write_viewport_policy::RETURN_TO_TAIL,
-        Backend_callback_drain_policy::KEEP_CALLBACKS_QUEUED);
-}
-
 std::optional<Terminal_session_result>
 Terminal_session::try_write_user_bytes_without_backend_drain_if_callbacks_empty(
     QByteArray bytes)

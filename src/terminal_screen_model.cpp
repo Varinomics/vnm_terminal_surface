@@ -4955,13 +4955,6 @@ void Terminal_screen_model::replace_visible_retained_line_ids()
     }
 }
 
-void Terminal_screen_model::rebase_visible_retained_line_ids_preserving_content()
-{
-    for (Terminal_screen_row& row : active_grid_rows()) {
-        rebase_retained_line_id_preserving_content(row);
-    }
-}
-
 void Terminal_screen_model::replace_row_with_erased_retained_line(Terminal_screen_row& row)
 {
     fill_row_with_erased_cells(row.cells);
@@ -10629,11 +10622,6 @@ bool Terminal_screen_model::active_grid_row_is_valid(active_grid_row_t row) cons
 bool Terminal_screen_model::primary_backing_row_is_valid(primary_backing_row_t row) const
 {
     return row.value >= 0 && row.value < primary_backing_row_count();
-}
-
-bool Terminal_screen_model::viewport_row_is_valid(viewport_row_t row) const
-{
-    return row.value >= 0 && row.value < m_config.grid_size.rows;
 }
 
 const std::vector<Terminal_screen_model::Terminal_screen_row>&
