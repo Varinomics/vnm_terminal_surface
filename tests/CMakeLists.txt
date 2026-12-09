@@ -1368,6 +1368,12 @@ if(VNM_TERMINAL_ENABLE_GPU_ATLAS_REPORT)
 
 endif()
 
+vnm_terminal_add_test(vnm_terminal_transport_backend
+    transport_backend/transport_backend_tests.cpp)
+set_tests_properties(vnm_terminal_transport_backend PROPERTIES
+    ENVIRONMENT "${vnm_terminal_qt_offscreen_environment}"
+    TIMEOUT 30 LABELS "terminal;transport;lifecycle")
+
 vnm_terminal_add_test(vnm_terminal_shaping_contract
     shaping_contract/shaping_contract_tests.cpp
 )

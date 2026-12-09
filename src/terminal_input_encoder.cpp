@@ -640,8 +640,11 @@ QByteArray control_key_bytes(const QKeyEvent& event)
     }
 }
 
-QByteArray special_key_bytes(const QKeyEvent& event)
+QByteArray special_key_bytes(const QKeyEvent& event, Terminal_key_encoding encoding)
 {
+#if !defined(Q_OS_WIN)
+    static_cast<void>(encoding);
+#endif
     switch (event.key()) {
         case Qt::Key_Return:
         case Qt::Key_Enter:
@@ -649,13 +652,14 @@ QByteArray special_key_bytes(const QKeyEvent& event)
 #if defined(Q_OS_WIN)
                 // The native operation below carries Shift while preserving
                 // the established Windows VT-input carriage-return byte.
-                return QByteArray(1, '\r');
-#else
-                return QByteArray(1, '\n');
+                if (encoding == Terminal_key_encoding::PLATFORM_NATIVE) {
+                    return QByteArray(1, '\r');
+                }
 #endif
+                return QByteArray(1, '\n');
             }
 #if defined(Q_OS_WIN)
-            if (terminal_modifiers(event) ==
+            if (encoding == Terminal_key_encoding::PLATFORM_NATIVE && terminal_modifiers(event) ==
                 (Qt::ControlModifier | Qt::AltModifier))
             {
                 // The native VK_RETURN path preserves the key record, and this
@@ -861,8 +865,12 @@ bool macos_option_selects_layout_text(const QKeyEvent& event)
 
 Encoded_key_event encode_terminal_key_event_bytes(
     const QKeyEvent&           event,
-    Terminal_input_mode_state  modes)
+    Terminal_input_mode_state  modes,
+    Terminal_key_encoding      encoding)
 {
+#if !defined(Q_OS_WIN)
+    static_cast<void>(encoding);
+#endif
     if (event.type() != QEvent::KeyPress) {
         return {};
     }
@@ -913,7 +921,7 @@ Encoded_key_event encode_terminal_key_event_bytes(
             : Windows_native_input_operation::WINDOWS_OP_NATIVE_KEY_STROKES};
     }
 
-    const QByteArray special_bytes = special_key_bytes(event);
+    const QByteArray special_bytes = special_key_bytes(event, encoding);
     if (!special_bytes.isEmpty()) {
         if (event.key() == Qt::Key_Escape) {
             return {special_bytes, preserve_alt_vt_bytes
@@ -950,7 +958,8 @@ Encoded_key_event encode_terminal_key_event_bytes(
     }
 
 #if defined(Q_OS_WIN)
-    if ((event.modifiers() & Qt::ControlModifier) != Qt::NoModifier &&
+    if (encoding == Terminal_key_encoding::PLATFORM_NATIVE &&
+        (event.modifiers() & Qt::ControlModifier) != Qt::NoModifier &&
         (event.key() == Qt::Key_3 || event.key() == Qt::Key_BracketLeft))
     {
         const QByteArray control_bytes = control_key_bytes(event);
@@ -1034,11 +1043,15 @@ Encoded_key_event encode_terminal_key_event_bytes(
 
 QByteArray encode_terminal_key_event(
     const QKeyEvent&           event,
-    Terminal_input_mode_state  modes)
+    Terminal_input_mode_state  modes,
+    Terminal_key_encoding      encoding)
 {
     VNM_TERMINAL_PROFILE_SCOPE("encode_terminal_key_event");
 
-    const Encoded_key_event encoded = encode_terminal_key_event_bytes(event, modes);
+    const Encoded_key_event encoded = encode_terminal_key_event_bytes(event, modes, encoding);
+    if (encoding == Terminal_key_encoding::VT) {
+        return encoded.bytes;
+    }
 #if defined(Q_OS_WIN)
     switch (encoded.windows_operation) {
         case Windows_native_input_operation::WINDOWS_OP_NATIVE_KEY_STROKES:
