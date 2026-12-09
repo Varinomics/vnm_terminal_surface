@@ -2,8 +2,8 @@
 
 This example runs `VNM_TerminalSurface` in a browser using Qt WebAssembly.
 The terminal parser, screen model, input encoder, and glyph renderer run in the
-browser. A development server starts a separate native shell for each connection
-and carries its PTY bytes over WebSocket.
+browser. It has two entry pages: a browser-local Bash demo and a development
+client for a separate native shell over WebSocket.
 
 ## Build
 
@@ -25,10 +25,55 @@ cmake --build build/browser_terminal --target browser_terminal
 
 Owned source dependencies follow their `master` branches. Sibling source
 checkouts can be supplied through the library's existing CMake dependency
-options. The example uses Qt's static LGPL build route by default; distributors
-must follow the [Qt linkage and distribution contract](../../docs/qt_rendering_policy.md).
+options. This opt-in browser example is a GPLv3 demonstration, including Qt's
+WebAssembly platform plugin. Its distribution and corresponding-source contract
+is in [browser demo distribution](demo_notices.md). The `lgpl_static` CMake value
+checks static linkage; it is not the license designation of this browser
+distribution. Normal native builds retain their
+[Qt linkage contract](../../docs/qt_rendering_policy.md).
 
-## Run
+## Browser-local demo
+
+After building, prepare the pinned browser runtime assets:
+
+```sh
+python3 examples/browser_terminal/prepare_demo.py build/browser_terminal
+```
+
+Serve that directory from a static host with these response headers, then open
+`browser_demo.html`:
+
+```text
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+The page starts an existing Bash port through the Wasmer browser runtime. It
+needs no shell server, shell access token, Wasmer account, or runtime
+configuration from the person opening it. Assets come from the same host as the
+page. Keyboard focus activates on startup and returns when the terminal is
+clicked.
+
+The shell has an in-memory filesystem and a limited port of coreutils; files
+reset when the page reloads. It cannot run arbitrary native Linux executables.
+Use explicit paths under `/workspace` for file examples: some utilities in this
+port do not inherit Bash's working directory consistently.
+
+For example:
+
+```sh
+printf 'hello from Bash\n' > /workspace/demo.txt
+cat /workspace/demo.txt
+printf 'alpha\nbeta\n' | wc -l
+printf '\033[32mgreen terminal text\033[0m\n'
+```
+
+`prepare_demo.py` verifies pinned upstream artifacts, installs their executable
+assets and notices, and compresses the Qt Wasm module. The demo decompresses that
+module in the browser so static hosts can store a smaller individual asset.
+See [runtime notices](runtime_notices.txt) for versions and source references.
+
+## Remote native shell
 
 On Linux, install `aiohttp` in a Python environment, then serve the
 generated files:
@@ -44,11 +89,6 @@ threads. The page contains the terminal surface. Type commands normally;
 resizing the page resizes the remote PTY. Exiting the shell leaves its last
 screen visible. Reloading starts a new shell.
 
-Press **Tab** after opening the page to move keyboard focus into the terminal.
-In the tested Chromium and Qt 6.12.1 combination, clicking the surface alone
-does not activate Qt's browser keyboard target; press Tab again if input loses
-focus. Resolving pointer activation is a follow-up for this prototype.
-
 The server binds to loopback and supplies the isolation headers required by
 WebAssembly threads. Each printed URL includes the development access token in
 its fragment. For access to a server on another machine, use a tunnel that
@@ -57,9 +97,8 @@ for the command, lifecycle, and transport contract.
 
 ## Prototype boundary
 
-This example exercises a dedicated remote shell through the real surface's
-transport attachment. It uses the glyph renderer and bundled font; it does not
-enable MSDF. The server is a development companion, with connection-scoped
-shells and no session reattachment. Browser keyboard reservations, clipboard
-permissions, and text composition remain subject to the browser and Qt's
-WebAssembly platform integration.
+Both modes use the real surface's transport attachment, glyph renderer, and
+bundled font; MSDF is disabled. The native server is a development companion,
+with connection-scoped shells and no session reattachment. Browser keyboard
+reservations, clipboard permissions, and text composition remain subject to
+the browser and Qt's WebAssembly platform integration.

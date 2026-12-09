@@ -4,13 +4,20 @@
 
 ## Qt 6
 
-Qt 6 Core, Gui, and Quick are required. The project uses Qt through either a
-commercial Qt license held by the distributor or LGPLv3. LGPL dynamic consumers
+Qt 6 Core, Gui, and Quick are required. Normal native product and library builds
+use Qt through either a commercial Qt license held by the distributor or
+LGPLv3. LGPL dynamic consumers
 keep the shared Qt libraries replaceable. LGPL static consumers supply the
 application relinking artifacts, corresponding Qt source, notices, license
 texts, and any required installation information described in
-`docs/qt_rendering_policy.md`. No GPL-only Qt module is allowed in the product
-dependency graph.
+`docs/qt_rendering_policy.md`. No GPL-only Qt module is allowed in the native
+product dependency graph.
+
+The standalone, opt-in browser example uses a separate GPLv3 distribution
+contract, including Qt's WebAssembly platform plugin. Its corresponding-source
+and notice requirements are recorded in
+[`examples/browser_terminal/demo_notices.md`](examples/browser_terminal/demo_notices.md).
+This example does not change the native commercial/LGPL contracts.
 
 The per-module records in `THIRD_PARTY/` name the Qt module, upstream project,
 license expression, CMake target, source path, and reviewed license posture.

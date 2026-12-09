@@ -23,6 +23,8 @@ qt_add_executable(browser_terminal MANUAL_FINALIZATION
     main.cpp
     browser_transport.cpp
     browser_transport.h
+    browser_shell_backend.cpp
+    browser_shell_backend.h
 )
 target_link_libraries(browser_terminal PRIVATE
     vnm_terminal_surface::vnm_terminal_surface
@@ -35,4 +37,6 @@ set_target_properties(browser_terminal PROPERTIES
 )
 qt_finalize_executable(browser_terminal)
 configure_file(browser_terminal.html browser_terminal.html COPYONLY)
+configure_file(browser_demo.html browser_demo.html COPYONLY)
+configure_file(browser_shell.js browser_shell.js COPYONLY)
 configure_file("${QT6_INSTALL_PREFIX}/plugins/platforms/qtloader.js" qtloader.js COPYONLY)

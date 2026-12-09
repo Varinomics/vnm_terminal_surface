@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VNM Terminal browser demo</title>
+  <style>
+    html, body, #screen { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+    #screen { position: relative; z-index: 0; }
+    body { background: #101214; color: #eee; font: 15px system-ui, sans-serif; }
+    #loading { position: fixed; inset: 0; display: grid; place-items: center;
+      background: #101214; z-index: 1; pointer-events: none;
+      padding: 24px; box-sizing: border-box; text-align: center; }
+    #loading[hidden] { display: none; }
+    #licenses { position: fixed; right: 10px; bottom: 6px; z-index: 2;
+      color: #a4abb2; background: #101214; padding: 2px 4px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div id="screen"></div>
+  <div id="loading" role="status">Starting terminal…</div>
+  <a id="licenses" href="licenses.html" target="_blank" rel="noopener">Licenses and source</a>
+  <script src="browser_terminal.js"></script>
+  <script src="qtloader.js"></script>
+  <script type="module">
+    import {create_browser_shell} from './browser_shell.js';
+
+    const loading = document.getElementById('loading');
+    const shell = create_browser_shell();
+    let failed = false;
+    const show_error = (error, message = 'The browser shell could not start. Reload the page to try again.') => {
+      console.error(error);
+      if (failed) return;
+      failed = true;
+      loading.textContent = message;
+      loading.hidden = false;
+      void shell.dispose().catch(console.error);
+    };
+    window.addEventListener('vnm-shell-ready', () => {
+      if (!failed) loading.hidden = true;
+    });
+    window.addEventListener('vnm-shell-error', event => show_error(event.detail));
+    window.addEventListener('pagehide', () => { void shell.dispose(); });
+
+    try {
+      const response = await fetch('browser_terminal.wasm.gz');
+      if (!response.ok) throw new Error('Terminal download failed: ' + response.status);
+      const stream = response.body.pipeThrough(new DecompressionStream('gzip'));
+      const wasm_binary = new Uint8Array(await new Response(stream).arrayBuffer());
+      await qtLoad({
+        arguments: ['--browser-shell'],
+        wasmBinary: wasm_binary,
+        vnm_browser_shell: shell,
+        qt: {
+          entryFunction: browser_terminal_entry,
+          containerElements: [document.getElementById('screen')],
+          onExit: exit => show_error(exit.text ?? `Terminal exited with code ${exit.code}`,
+            'This browser could not start the terminal. Reload the page or try a browser with WebGL 2 enabled.')
+        }
+      });
+    } catch (error) {
+      show_error(error);
+    }
+  </script>
+</body>
+</html>

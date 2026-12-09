@@ -92,8 +92,12 @@ selects MSDF text when available and permits shaped glyph-atlas fallback.
 `MSDF` and `GLYPH` force one text path for diagnostics; forced modes do not
 silently switch to the other text path.
 
-The project uses Qt through a commercial Qt license held by the distributor or
-an LGPL route recorded in `THIRD_PARTY_NOTICES.md` and `THIRD_PARTY/`.
+Normal native product and library builds use Qt through a commercial Qt license
+held by the distributor or an LGPL route recorded in `THIRD_PARTY_NOTICES.md`
+and `THIRD_PARTY/`. The standalone, opt-in
+[browser example](../examples/browser_terminal/demo_notices.md) has a separate
+GPLv3 distribution contract, including Qt's WebAssembly platform plugin. That
+example does not change the native build defaults or the contracts below.
 `VNM_TERMINAL_QT_LICENSE_ROUTE` selects the linkage contract:
 
 - `lgpl_dynamic` is the default and requires shared Qt libraries. Product
@@ -109,7 +113,8 @@ an LGPL route recorded in `THIRD_PARTY_NOTICES.md` and `THIRD_PARTY/`.
   linkage; it does not certify a distribution package or distribution channel.
 - `commercial` requires the distributor's applicable commercial Qt license.
 
-No GPL-only Qt module is allowed in the product dependency graph in any route.
+No GPL-only Qt module is allowed in the native product dependency graph in any
+of these commercial/LGPL routes.
 Qt source is not vendored in this repository. Every LGPL distribution supplies
 the applicable notices and license texts. Distribution terms must preserve the
 recipient's LGPL rights; an app store is not an exception to those obligations.
