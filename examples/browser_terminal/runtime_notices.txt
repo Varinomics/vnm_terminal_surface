@@ -11,6 +11,7 @@ Distribution: https://registry.npmjs.org/@wasmer/sdk/-/sdk-0.19.1.tgz
 SHA-256: 624318b597cc9539ab3615c4aba3bc2a428916ae5d04635736cfdd3ccfd93399
 Executable JavaScript and Wasm are unchanged; development declarations and source
 maps are omitted. The SDK's Acorn notice is preserved in its pkg/snippets tree.
+The Wasm module is delivered as gzip and decompressed before SDK initialization.
 
 Bash, Wasmer package 1.0.25
 Copyright (C) Free Software Foundation, Inc. and the Bash contributors.
@@ -26,7 +27,7 @@ https://github.com/wasix-org/wasix-libc
 Distribution:
 https://cdn.wasmer.io/webcimages/059606d132e2e6bc1afe3b432ee64dcb1b1b059815c8bb213cf3b24798ef21e1.webc
 WEBC SHA-256: 059606d132e2e6bc1afe3b432ee64dcb1b1b059815c8bb213cf3b24798ef21e1
-The unmodified Bash atom is extracted from that package as bash.wasm.
+The unmodified Bash atom is extracted from that package and delivered as bash.wasm.gz.
 Atom SHA-256: 5b37a9f95fca50f55024b7fc37b786fa80024e55320266cb19936729d24c70ce
 
 Coreutils, Wasmer package 1.0.19
@@ -37,7 +38,7 @@ WASIX port: https://github.com/wasix-org/coreutils
 Distribution:
 https://cdn.wasmer.io/webcimages/6b2fd4494bd198f60859987608a7633f807a05147e4d8398ec061639d047ce75.webc
 SHA-256: 6b2fd4494bd198f60859987608a7633f807a05147e4d8398ec061639d047ce75
-The package is distributed byte-for-byte unchanged.
+The package is delivered as coreutils.webc.gz; its decompressed bytes are unchanged.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of
 this software and associated documentation files (the "Software"), to deal in

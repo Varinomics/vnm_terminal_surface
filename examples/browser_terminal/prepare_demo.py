@@ -35,6 +35,12 @@ def verified_bytes(cache, name, url, expected):
     return data
 
 
+def write_gzip(path, data):
+    with path.open('wb') as output:
+        with gzip.GzipFile(filename='', fileobj=output, mode='wb', compresslevel=9, mtime=0) as compressed:
+            compressed.write(data)
+
+
 def prepare(build, cache):
     wasm = (build / 'browser_terminal.wasm').read_bytes()
     sdk = verified_bytes(cache, 'sdk-0.19.1.tgz', SDK_URL, SDK_SHA256)
@@ -49,7 +55,9 @@ def prepare(build, cache):
         raise ValueError('Bash atom does not match the pinned package')
 
     runtime = build / 'runtime'
-    runtime.mkdir(exist_ok=True)
+    if runtime.exists():
+        shutil.rmtree(runtime)
+    runtime.mkdir()
     with tarfile.open(fileobj=io.BytesIO(sdk), mode='r:gz') as archive:
         for member in archive.getmembers():
             path = PurePosixPath(member.name)
@@ -62,9 +70,13 @@ def prepare(build, cache):
                 continue
             target = runtime / 'wasmer' / relative
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(archive.extractfile(member).read())
-    (runtime / 'bash.wasm').write_bytes(atom)
-    (runtime / 'coreutils.webc').write_bytes(coreutils)
+            data = archive.extractfile(member).read()
+            if target.suffix == '.wasm':
+                write_gzip(target.with_suffix('.wasm.gz'), data)
+            else:
+                target.write_bytes(data)
+    write_gzip(runtime / 'bash.wasm.gz', atom)
+    write_gzip(runtime / 'coreutils.webc.gz', coreutils)
     with tarfile.open(fileobj=io.BytesIO(coi), mode='r:gz') as archive:
         for source, target in [('package/coi-serviceworker.js', 'coi-serviceworker.js'),
                                ('package/LICENSE', 'coi-serviceworker-LICENSE.txt')]:
@@ -76,9 +88,7 @@ def prepare(build, cache):
     shutil.copyfile(Path(__file__).with_name('runtime_notices.txt'), runtime / 'NOTICE.txt')
     shutil.copyfile(Path(__file__).with_name('demo_licenses.html'), build / 'licenses.html')
     shutil.copyfile(Path(__file__).resolve().parents[2] / 'LICENSE', build / 'COPYING.txt')
-    with (build / 'browser_terminal.wasm.gz').open('wb') as output:
-        with gzip.GzipFile(filename='', fileobj=output, mode='wb', compresslevel=9, mtime=0) as compressed:
-            compressed.write(wasm)
+    write_gzip(build / 'browser_terminal.wasm.gz', wasm)
     print(f'Prepared {runtime} and browser_terminal.wasm.gz')
 
 

@@ -75,8 +75,10 @@ printf '\033[32mgreen terminal text\033[0m\n'
 ```
 
 `prepare_demo.py` verifies pinned upstream artifacts, installs their executable
-assets and notices, and compresses the Qt Wasm module. The demo decompresses that
-module in the browser so static hosts can store a smaller individual asset.
+assets and notices, and compresses the Qt, Wasmer, Bash, and coreutils binaries.
+The demo decompresses those assets in the browser so static hosts transfer fewer
+bytes without requiring response-header configuration. The preparation command
+replaces its generated `runtime/` directory.
 See [runtime notices](runtime_notices.txt) for versions and source references.
 
 ## Remote native shell

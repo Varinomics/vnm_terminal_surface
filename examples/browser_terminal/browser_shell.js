@@ -20,12 +20,19 @@ export function create_browser_shell()
     let ready_announced = false;
     let last_output_cr = false;
 
-    async function load_bytes(path)
+    async function load_compressed(path, content_type = "application/octet-stream")
     {
         const response = await fetch(new URL(path, import.meta.url), {signal: abort.signal});
         if (!response.ok) {
             throw new Error(`Unable to load browser shell assets: HTTP ${response.status}`);
         }
+        const stream = response.body.pipeThrough(new DecompressionStream("gzip"));
+        return new Response(stream, {headers: {"Content-Type": content_type}});
+    }
+
+    async function load_bytes(path)
+    {
+        const response = await load_compressed(path);
         return new Uint8Array(await response.arrayBuffer());
     }
 
@@ -33,11 +40,14 @@ export function create_browser_shell()
     {
         const {Wasmer} = await import("./runtime/wasmer/dist/index.js");
         abort.signal.throwIfAborted();
-        wasmer = new Wasmer();
+        // A streamed Response preserves Wasm compilation during decompression.
+        wasmer = new Wasmer({
+            wasm: load_compressed("./runtime/wasmer/pkg/wasmer_sdk_js_bg.wasm.gz", "application/wasm"),
+        });
         const [, bash_bytes, coreutils_bytes] = await Promise.all([
             wasmer.ready(),
-            load_bytes("./runtime/bash.wasm"),
-            load_bytes("./runtime/coreutils.webc"),
+            load_bytes("./runtime/bash.wasm.gz"),
+            load_bytes("./runtime/coreutils.webc.gz"),
         ]);
         abort.signal.throwIfAborted();
 

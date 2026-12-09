@@ -29,6 +29,9 @@ qt_add_executable(browser_terminal MANUAL_FINALIZATION
 target_link_libraries(browser_terminal PRIVATE
     vnm_terminal_surface::vnm_terminal_surface
 )
+# This example uses one registered face; the shared catalog's other fonts are
+# not needed by either browser backend.
+vnm_fonts_embed_subset(browser_terminal UbuntuSansMonoDerivativeVnm-Regular.ttf)
 target_link_options(browser_terminal PRIVATE "-lwebsocket.js")
 set_target_properties(browser_terminal PROPERTIES
     NO_WASM_DEFAULT_FILES TRUE
