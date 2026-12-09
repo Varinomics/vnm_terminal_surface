@@ -525,9 +525,19 @@ installed consumer API.
 
 ### Remote transport terminals
 
-A remote viewer can attach its authorized terminal transport with
-`VNM_TerminalSurface::start_transport_terminal()`. Implement
-`vnm_terminal::internal::Terminal_backend` for that transport and transfer
+Remote transport attachment requires a source checkout of the full surface.
+Use the `add_subdirectory` integration above and implement
+`vnm_terminal::internal::Terminal_backend` from
+`vnm_terminal/internal/backend_contract.h` in that checkout. This internal
+contract includes `vnm_terminal/internal/metrics_contract.h`; neither header
+is installed. The installed surface header declares
+`start_transport_terminal()`, but the package alone does not provide the
+contract needed to implement its backend. Source integrations must follow
+changes to these internal types, which have no source- or binary-stability
+guarantee.
+
+A remote viewer using this source integration can attach its authorized terminal
+transport with `VNM_TerminalSurface::start_transport_terminal()` and transfer
 ownership on the surface's GUI thread. The surface supplies its grid and output
 limits, parses remote bytes, encodes keyboard and pointer input, and keeps its
 normal scrollback, selection, and rendering behavior.
