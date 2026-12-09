@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VNM Terminal</title>
+  <style>
+    html, body, #screen { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+    body { background: #101214; }
+  </style>
+</head>
+<body>
+  <div id="screen"></div>
+  <script src="browser_terminal.js"></script>
+  <script src="qtloader.js"></script>
+  <script>
+    qtLoad({
+      qt: {
+        entryFunction: browser_terminal_entry,
+        containerElements: [document.getElementById("screen")]
+      }
+    }).catch(error => console.error(error));
+  </script>
+</body>
+</html>
