@@ -56,3 +56,12 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+coi-serviceworker 0.1.7
+Copyright (c) Guido Zuidhof and contributors. MIT License.
+The full license is preserved as coi-serviceworker-LICENSE.txt beside the demo.
+This unmodified same-origin service worker adds cross-origin isolation headers
+when a static host cannot set them. It passes requests through without caching.
+Source: https://github.com/gzuidhof/coi-serviceworker
+Distribution: https://registry.npmjs.org/coi-serviceworker/-/coi-serviceworker-0.1.7.tgz
+SHA-256: 6a546d4748e215220de923cf5dbb887104cec1aa7bb9afc2e925ba376a229616

@@ -14,6 +14,8 @@ from urllib.request import urlopen
 
 SDK_URL = 'https://registry.npmjs.org/@wasmer/sdk/-/sdk-0.19.1.tgz'
 SDK_SHA256 = '624318b597cc9539ab3615c4aba3bc2a428916ae5d04635736cfdd3ccfd93399'
+COI_URL = 'https://registry.npmjs.org/coi-serviceworker/-/coi-serviceworker-0.1.7.tgz'
+COI_SHA256 = '6a546d4748e215220de923cf5dbb887104cec1aa7bb9afc2e925ba376a229616'
 BASH_SHA256 = '059606d132e2e6bc1afe3b432ee64dcb1b1b059815c8bb213cf3b24798ef21e1'
 COREUTILS_SHA256 = '6b2fd4494bd198f60859987608a7633f807a05147e4d8398ec061639d047ce75'
 BASH_ATOM_SHA256 = '5b37a9f95fca50f55024b7fc37b786fa80024e55320266cb19936729d24c70ce'
@@ -36,6 +38,7 @@ def verified_bytes(cache, name, url, expected):
 def prepare(build, cache):
     wasm = (build / 'browser_terminal.wasm').read_bytes()
     sdk = verified_bytes(cache, 'sdk-0.19.1.tgz', SDK_URL, SDK_SHA256)
+    coi = verified_bytes(cache, 'coi-serviceworker-0.1.7.tgz', COI_URL, COI_SHA256)
     bash = verified_bytes(cache, 'bash-1.0.25.webc', WEBC_URL.format(BASH_SHA256), BASH_SHA256)
     coreutils = verified_bytes(cache, 'coreutils-1.0.19.webc',
                               WEBC_URL.format(COREUTILS_SHA256), COREUTILS_SHA256)
@@ -62,6 +65,13 @@ def prepare(build, cache):
             target.write_bytes(archive.extractfile(member).read())
     (runtime / 'bash.wasm').write_bytes(atom)
     (runtime / 'coreutils.webc').write_bytes(coreutils)
+    with tarfile.open(fileobj=io.BytesIO(coi), mode='r:gz') as archive:
+        for source, target in [('package/coi-serviceworker.js', 'coi-serviceworker.js'),
+                               ('package/LICENSE', 'coi-serviceworker-LICENSE.txt')]:
+            member = archive.getmember(source)
+            if not member.isfile():
+                raise ValueError(f'Unexpected package entry: {source}')
+            (build / target).write_bytes(archive.extractfile(member).read())
     (runtime / 'Bash-COPYING.txt').write_bytes((Path(__file__).resolve().parents[2] / 'LICENSE').read_bytes())
     shutil.copyfile(Path(__file__).with_name('runtime_notices.txt'), runtime / 'NOTICE.txt')
     shutil.copyfile(Path(__file__).with_name('demo_licenses.html'), build / 'licenses.html')

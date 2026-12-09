@@ -20,29 +20,97 @@
   <div id="screen"></div>
   <div id="loading" role="status">Starting terminal…</div>
   <a id="licenses" href="licenses.html" target="_blank" rel="noopener">Licenses and source</a>
-  <script src="browser_terminal.js"></script>
-  <script src="qtloader.js"></script>
   <script type="module">
-    import {create_browser_shell} from './browser_shell.js';
-
     const loading = document.getElementById('loading');
-    const shell = create_browser_shell();
+    let shell = null;
     let failed = false;
     const show_error = (error, message = 'The browser shell could not start. Reload the page to try again.') => {
-      console.error(error);
       if (failed) return;
       failed = true;
+      console.error(error);
       loading.textContent = message;
       loading.hidden = false;
-      void shell.dispose().catch(console.error);
+      void shell?.dispose().catch(console.error);
     };
+
+    function load_script(source) {
+      return new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = source;
+        script.onload = resolve;
+        script.onerror = () => reject(new Error('Could not load ' + source));
+        document.head.appendChild(script);
+      });
+    }
+
+    async function ensure_isolation() {
+      const reload_key = 'vnm-isolation-reload:' + location.pathname;
+      if (window.crossOriginIsolated === true) {
+        try { sessionStorage.removeItem(reload_key); } catch {}
+        return;
+      }
+      if (!window.isSecureContext || !navigator.serviceWorker ||
+          window.crossOriginIsolated !== false) {
+        throw new Error('Browser isolation is unavailable in this context.');
+      }
+      if (sessionStorage.getItem(reload_key)) {
+        sessionStorage.removeItem(reload_key);
+        throw new Error('Browser isolation was unavailable after the automatic reload.');
+      }
+
+      loading.textContent = 'Preparing terminal…';
+      const worker_url = new URL('coi-serviceworker.js', location.href).href;
+      // This document cannot become isolated in place. The library installs
+      // the worker; reload once only after that worker controls the page.
+      await new Promise((resolve, reject) => {
+        let stopped = false;
+        let reloading = false;
+        const fail = error => {
+          if (stopped) return;
+          stopped = true;
+          clearTimeout(timeout);
+          navigator.serviceWorker.removeEventListener('controllerchange', reload_when_controlled);
+          reject(error);
+        };
+        const reload_when_controlled = () => {
+          if (stopped || reloading || navigator.serviceWorker.controller?.scriptURL !== worker_url) return;
+          try {
+            sessionStorage.setItem(reload_key, '1');
+            reloading = true;
+            location.reload();
+          } catch (error) {
+            fail(error);
+          }
+        };
+        const timeout = setTimeout(() => fail(new Error('Timed out preparing browser isolation.')), 20000);
+        window.coi = {
+          shouldRegister: () => true,
+          shouldDeregister: () => false,
+          coepCredentialless: () => false,
+          doReload: reload_when_controlled,
+          quiet: true
+        };
+        navigator.serviceWorker.addEventListener('controllerchange', reload_when_controlled);
+        load_script(worker_url).then(() => {
+          reload_when_controlled();
+          void navigator.serviceWorker.ready.then(reload_when_controlled, fail);
+        }, fail);
+      });
+    }
+
     window.addEventListener('vnm-shell-ready', () => {
       if (!failed) loading.hidden = true;
     });
     window.addEventListener('vnm-shell-error', event => show_error(event.detail));
-    window.addEventListener('pagehide', () => { void shell.dispose(); });
+    window.addEventListener('pagehide', () => { void shell?.dispose(); });
 
     try {
+      await ensure_isolation();
+      console.info('Terminal isolation ready:', window.crossOriginIsolated);
+      loading.textContent = 'Starting terminal…';
+      await Promise.all([load_script('browser_terminal.js'), load_script('qtloader.js')]);
+      const {create_browser_shell} = await import('./browser_shell.js');
+      shell = create_browser_shell();
       const response = await fetch('browser_terminal.wasm.gz');
       if (!response.ok) throw new Error('Terminal download failed: ' + response.status);
       const stream = response.body.pipeThrough(new DecompressionStream('gzip'));
@@ -59,7 +127,8 @@
         }
       });
     } catch (error) {
-      show_error(error);
+      show_error(error, window.crossOriginIsolated === true ? undefined :
+        'This browser could not prepare the terminal. Reload the page or try another browser.');
     }
   </script>
 </body>

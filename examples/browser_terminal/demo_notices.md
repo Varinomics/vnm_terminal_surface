@@ -20,6 +20,8 @@ WASIX Bash module from package 1.0.25, and coreutils package 1.0.19. Run
 their preserved licenses, and the compressed terminal binary. The exact
 distribution hashes and source links are in `runtime_notices.txt`; the script
 copies these notices into the prepared `runtime/` directory.
+It also supplies the MIT-licensed `coi-serviceworker` 0.1.7 script and license
+for static hosts without cross-origin isolation headers.
 
 The Qt 6.12.1 source packages are available from:
 

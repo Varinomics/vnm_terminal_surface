@@ -40,8 +40,14 @@ After building, prepare the pinned browser runtime assets:
 python3 examples/browser_terminal/prepare_demo.py build/browser_terminal
 ```
 
-Serve that directory from a static host with these response headers, then open
-`browser_demo.html`:
+Serve that directory from an ordinary HTTPS static host, or from localhost
+while developing, then open `browser_demo.html`. The bundled service worker
+enables browser isolation and automatically reloads the first visit once. Qt
+and the shell start after isolation is established; no shell backend or visitor
+configuration is required.
+
+Hosts that already provide these response headers start directly and bypass
+the service worker helper:
 
 ```text
 Cross-Origin-Opener-Policy: same-origin
