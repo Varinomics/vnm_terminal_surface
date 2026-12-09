@@ -523,6 +523,23 @@ Source-tree headers under
 `include/vnm_terminal/internal` are implementation and test contracts, not
 installed consumer API.
 
+### Remote transport terminals
+
+A remote viewer can attach its authorized terminal transport with
+`VNM_TerminalSurface::start_transport_terminal()`. Implement
+`vnm_terminal::internal::Terminal_backend` for that transport and transfer
+ownership on the surface's GUI thread. The surface supplies its grid and output
+limits, parses remote bytes, encodes keyboard and pointer input, and keeps its
+normal scrollback, selection, and rendering behavior.
+
+This path never selects a native process backend or inherits the viewer's
+process environment. The backend's startup argv is a transport marker, not a
+shell command. Resolve and launch the selected shell on the remote host before
+attaching the transport; the transport owns authorization, acknowledgements,
+backpressure, and disconnect/close policy. A failed attachment has no native
+fallback. Destroying the surface retires its backend using the same lifecycle
+contract as other terminal sessions.
+
 ### Windows ConPTY Runtime
 
 Windows hosts linking the full surface target must call

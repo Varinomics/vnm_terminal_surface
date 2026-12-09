@@ -6005,6 +6005,17 @@ Terminal_process_start_result VNM_TerminalSurface::start_native_terminal(
         std::move(launch_config));
 }
 
+Terminal_process_start_result VNM_TerminalSurface::start_transport_terminal(
+    std::unique_ptr<term::Terminal_backend> backend)
+{
+    term::Terminal_launch_config config;
+    // The session validates argv for every backend. This is a transport label,
+    // never an executable to resolve on either endpoint.
+    config.argv                = {QStringLiteral("remote-terminal")};
+    config.inherit_environment = false;
+    return start_backend_terminal(std::move(backend), std::move(config));
+}
+
 std::optional<vnm_terminal::process_cpu_time_t>
 VNM_TerminalSurface::process_cpu_time() const
 {
