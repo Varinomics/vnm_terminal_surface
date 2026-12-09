@@ -153,6 +153,8 @@ public:
         const QKeyEvent&           event,
         std::uint64_t              interaction_trace_id = 0U);
 
+    Terminal_key_encoding key_encoding() const;
+
     // Writes a terminal mouse report without draining backend callbacks only
     // when callback ingress is empty under the session lock. Returns std::nullopt
     // without writing when pending callbacks could make mouse protocol state stale.

@@ -2392,6 +2392,12 @@ Terminal_key_event_result Terminal_session::write_key_event(
         interaction_trace_id);
 }
 
+Terminal_key_encoding Terminal_session::key_encoding() const
+{
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    return m_config.key_encoding;
+}
+
 Terminal_key_event_result Terminal_session::write_key_event_locked(
     const QKeyEvent&                   event,
     Backend_callback_drain_policy      drain_policy,
@@ -2400,7 +2406,7 @@ Terminal_key_event_result Terminal_session::write_key_event_locked(
     const Terminal_input_mode_state modes = m_screen_model.has_value()
         ? m_screen_model->input_mode_state()
         : Terminal_input_mode_state{};
-    QByteArray bytes = encode_terminal_key_event(event, modes);
+    QByteArray bytes = encode_terminal_key_event(event, modes, m_config.key_encoding);
     if (bytes.isEmpty()) {
         return {};
     }

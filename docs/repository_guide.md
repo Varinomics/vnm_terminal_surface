@@ -532,6 +532,13 @@ ownership on the surface's GUI thread. The surface supplies its grid and output
 limits, parses remote bytes, encodes keyboard and pointer input, and keeps its
 normal scrollback, selection, and rendering behavior.
 
+Transport sessions encode keys as portable VT bytes on every viewer platform.
+Windows viewers therefore send terminal text and escape sequences instead of
+local ConPTY key records. Keyboard-layout text and negotiated terminal modes
+still apply, including application cursor/keypad modes; alternate-screen wheel
+keys use the same policy. Mouse, paste, focus, and image protocols retain their
+normal negotiated encoding. Native sessions keep their platform key encoding.
+
 This path never selects a native process backend or inherits the viewer's
 process environment. The backend's startup argv is a transport marker, not a
 shell command. Resolve and launch the selected shell on the remote host before

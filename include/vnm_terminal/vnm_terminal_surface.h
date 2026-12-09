@@ -838,6 +838,8 @@ public:
      * connection and close policy. Its start callback receives the display grid
      * and output-delivery limits, with no inherited local environment or real
      * executable. The surface never selects a native backend on this path.
+     * Keyboard input uses portable VT bytes on every viewer platform, without
+     * local Windows console key records. Terminal modes still control encoding.
      * Call on the GUI thread with no live session. Ownership transfers even on
      * failure; callbacks and teardown follow Terminal_backend's contract.
      */
@@ -1047,7 +1049,8 @@ private:
         std::unique_ptr<vnm_terminal::internal::Terminal_backend>
                                backend,
         vnm_terminal::internal::Terminal_launch_config
-                               launch_config);
+                               launch_config,
+        bool                   transport_input = false);
 
     struct backend_callback_drain_result_t
     {

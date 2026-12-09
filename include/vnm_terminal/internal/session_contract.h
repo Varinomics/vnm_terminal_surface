@@ -5,6 +5,7 @@
 #include "vnm_terminal/internal/parser_action.h"
 #include "vnm_terminal/internal/render_snapshot.h"
 #include "vnm_terminal/internal/terminal_history_ring.h"
+#include "vnm_terminal/internal/terminal_input_encoder.h"
 #include "vnm_terminal/internal/viewport_contract.h"
 #include <QByteArray>
 #include <QSizeF>
@@ -314,6 +315,7 @@ struct Terminal_session_config
     std::optional<terminal_text_area_resize_arbitration_config_t>
                                     text_area_resize_arbitration;
     std::shared_ptr<Terminal_transcript_recorder> transcript_recorder;
+    Terminal_key_encoding           key_encoding = Terminal_key_encoding::PLATFORM_NATIVE;
 };
 
 class Bounded_terminal_command_queue

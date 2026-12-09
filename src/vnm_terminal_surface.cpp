@@ -6013,7 +6013,7 @@ Terminal_process_start_result VNM_TerminalSurface::start_transport_terminal(
     // never an executable to resolve on either endpoint.
     config.argv                = {QStringLiteral("remote-terminal")};
     config.inherit_environment = false;
-    return start_backend_terminal(std::move(backend), std::move(config));
+    return start_backend_terminal(std::move(backend), std::move(config), true);
 }
 
 std::optional<vnm_terminal::process_cpu_time_t>
@@ -7837,7 +7837,8 @@ void VNM_TerminalSurface::wheelEvent(QWheelEvent* event)
             term::Terminal_session_result last_result;
             QKeyEvent key_event(QEvent::KeyPress, key, Qt::NoModifier, {});
             const QByteArray key_bytes =
-                term::encode_terminal_key_event(key_event, published_input_modes);
+                term::encode_terminal_key_event(
+                    key_event, published_input_modes, m_private->session->key_encoding());
             if (key_bytes.isEmpty()) {
                 return false;
             }
@@ -8646,7 +8647,8 @@ void VNM_TerminalSurface::refresh_lcd_subpixel_policy()
 
 Terminal_process_start_result VNM_TerminalSurface::start_backend_terminal(
     std::unique_ptr<term::Terminal_backend>    backend,
-    term::Terminal_launch_config               launch_config)
+    term::Terminal_launch_config               launch_config,
+    bool                                      transport_input)
 {
     Input_frontier_scope input_frontier(*this, true, false);
     Q_ASSERT(thread() == QThread::currentThread());
@@ -8725,6 +8727,8 @@ Terminal_process_start_result VNM_TerminalSurface::start_backend_terminal(
 #endif
 
     term::Terminal_session_config session_config;
+    session_config.key_encoding = transport_input
+        ? term::Terminal_key_encoding::VT : term::Terminal_key_encoding::PLATFORM_NATIVE;
     // Use the session's default pause threshold to limit streaming backlog.
     // The larger hard limit allows bursts already in flight.
     session_config.output_queue_limits.hard_limit_bytes =

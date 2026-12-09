@@ -11,6 +11,12 @@ class QKeyEvent;
 
 namespace vnm_terminal::internal {
 
+enum class Terminal_key_encoding
+{
+    PLATFORM_NATIVE,
+    VT,
+};
+
 enum class Terminal_paste_framing_policy
 {
     DISABLED,
@@ -51,10 +57,13 @@ struct Terminal_mouse_event
 // is represented as a native console key, each accepted press is a balanced
 // logical stroke (down then up); auto-repeat KeyPress events are separate
 // strokes, and KeyRelease events produce no additional input. This does not
-// model a physical key held across separate Qt events.
+// model a physical key held across separate Qt events. VT selects portable
+// terminal bytes without the local platform's native-console record wrapping;
+// keyboard-layout text and the terminal's negotiated modes still apply.
 QByteArray encode_terminal_key_event(
     const QKeyEvent&               event,
-    Terminal_input_mode_state      modes);
+    Terminal_input_mode_state      modes,
+    Terminal_key_encoding          encoding = Terminal_key_encoding::PLATFORM_NATIVE);
 
 QByteArray encode_terminal_mouse_event(
     Terminal_mouse_event           event,
