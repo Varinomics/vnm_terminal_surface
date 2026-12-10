@@ -39,6 +39,14 @@ provenance and rebuilds.
    [change-to-test matrix](change_to_test_matrix.md) to select any relevant check
    not covered by applicable CI. Do not duplicate hosted validation locally.
 
+For a release of the browser example, also complete its
+[demo benchmark evidence](../examples/browser_terminal/benchmark.md#before-a-browser-release)
+before publication. Record Nelostie and Impulse GERP 2025 dispositions for the
+browser candidate. Preparation checks and native-only runs do not establish
+browser performance; blocked or inconclusive evidence is not a pass. This
+browser-specific gate does not block unrelated native source or application
+releases.
+
 ## Publish and finish the pair
 
 Create an annotated `v<version>` tag on the reviewed, validated surface release

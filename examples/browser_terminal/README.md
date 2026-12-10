@@ -103,6 +103,10 @@ its fragment. For access to a server on another machine, use a tunnel that
 preserves the loopback host and port. See [server usage and protocol](server.md)
 for the command, lifecycle, and transport contract.
 
+For native Nelostie and Impulse GERP 2025 workloads, see
+[browser benchmark preparation](benchmark.md) for the supported producer routes,
+prebuilt-input checks, and measurement procedure.
+
 ## Prototype boundary
 
 Both modes use the real surface's transport attachment, glyph renderer, and

@@ -27,3 +27,6 @@ capability before starting a process. It also supplies the COOP and COEP
 headers required by the threaded WebAssembly build. `--port` selects another
 loopback port. The executable and working directory are chosen by the server's
 command line; the browser supplies terminal input and grid dimensions.
+
+Use [browser benchmark preparation](benchmark.md) to check prebuilt native demo
+inputs and prepare a reproducible loopback run without starting the workload.
