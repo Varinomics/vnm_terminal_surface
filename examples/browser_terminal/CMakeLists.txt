@@ -25,7 +25,11 @@ qt_add_executable(browser_terminal MANUAL_FINALIZATION
     browser_transport.h
     browser_shell_backend.cpp
     browser_shell_backend.h
+    browser_metrics.cpp
+    browser_metrics.h
+    browser_metrics_binding.cpp
 )
+target_compile_definitions(browser_terminal PRIVATE VNM_BROWSER_BUILD_CONFIGURATION="$<CONFIG>")
 target_link_libraries(browser_terminal PRIVATE
     vnm_terminal_surface::vnm_terminal_surface
 )

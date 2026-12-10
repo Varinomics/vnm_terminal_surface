@@ -81,21 +81,29 @@ bytes without requiring response-header configuration. The preparation command
 replaces its generated `runtime/` directory.
 See [runtime notices](runtime_notices.txt) for versions and source references.
 
-## Remote native shell
+## Native shell
 
-On Linux, install `aiohttp` in a Python environment, then serve the
-generated files:
+Build the desktop `browser_terminal_backend` companion as described in
+[server usage and protocol](server.md). It uses the library's existing Windows
+ConPTY or POSIX PTY backend. With Python 3.11 or newer and `aiohttp`, serve the
+generated browser files and select the native command. For example, on Linux:
 
 ```sh
 python3 -m pip install aiohttp
 python3 examples/browser_terminal/server.py \
-    --directory build/browser_terminal -- /bin/sh -i
+    --directory build/browser_terminal \
+    --backend build/browser_backend/browser_terminal_backend -- /bin/sh -i
 ```
 
 Open the URL printed by the server in a browser with WebGL 2 and WebAssembly
 threads. The page contains the terminal surface. Type commands normally;
-resizing the page resizes the remote PTY. Exiting the shell leaves its last
+resizing the page resizes the native PTY. Exiting the shell leaves its last
 screen visible. Reloading starts a new shell.
+
+On Windows, use the deployed `browser_terminal_backend.exe` and a Windows shell
+or workload. The server guide includes the native build and PowerShell commands.
+`--backend` is a required prebuilt helper; no local toolchain is started by the
+server. The browser-local Wasmer demo keeps its independent startup path.
 
 The server binds to loopback and supplies the isolation headers required by
 WebAssembly threads. Each printed URL includes the development access token in

@@ -73,11 +73,19 @@ jobs:
           archives: 'icu qtbase qtdeclarative'
           cache: 'true'
 
+      - name: Install browser bridge test dependency
+        run: |
+          python3 -m venv "$RUNNER_TEMP/vnm-browser-python"
+          "$RUNNER_TEMP/vnm-browser-python/bin/python" -m pip install aiohttp
+          echo "VNM_BROWSER_PYTHON=$RUNNER_TEMP/vnm-browser-python/bin/python" >> "$GITHUB_ENV"
+
       - name: Configure CMake
         run: |
           cmake -B build -S . \
             -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} \
             -DVNM_TERMINAL_BUILD_BENCHMARKS=OFF \
+            -DVNM_TERMINAL_BUILD_BROWSER_BACKEND=ON \
+            -DPython3_EXECUTABLE="$VNM_BROWSER_PYTHON" \
             -DVNM_TERMINAL_ENABLE_PROFILING=OFF \
             -DBUILD_TESTING=ON
 
@@ -292,3 +300,139 @@ jobs:
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ${{ steps.restore_compiler_cache.outputs.cache-primary-key }}
+
+  browser-build:
+    name: Qt WebAssembly Browser Terminal (compile and link)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      VNM_WASM_QT_VERSION: '6.12.0'
+      VNM_WASM_EMSDK_VERSION: '5.0.5'
+      VNM_WASM_EMSDK_COMMIT: c9ef2c9d6000341d667a32a807ba47ca489d1e1b
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      EMCC_CORES: '4'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Prepare build tools and cache paths
+        run: |
+          echo "VNM_WASM_EMSDK_DIR=$RUNNER_TEMP/vnm-browser-emsdk" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$RUNNER_TEMP/vnm-terminal-surface-wasm-ccache" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build ccache
+
+      # Core/Gui/Quick and their private headers come from these archives.
+      # The matching desktop kit supplies moc, rcc and Qt Declarative host tools.
+      - name: Install Qt host tools
+        uses: jurplel/install-qt-action@v4.3.1
+        with:
+          version: ${{ env.VNM_WASM_QT_VERSION }}
+          host: linux
+          target: desktop
+          arch: linux_gcc_64
+          archives: 'icu qtbase qtdeclarative'
+          cache: 'true'
+
+      - name: Retain Qt host path
+        run: echo "VNM_WASM_QT_HOST_PATH=$QT_ROOT_DIR" >> "$GITHUB_ENV"
+
+      - name: Install Qt WebAssembly multithread kit
+        uses: jurplel/install-qt-action@v4.3.1
+        with:
+          version: ${{ env.VNM_WASM_QT_VERSION }}
+          host: all_os
+          target: wasm
+          arch: wasm_multithread
+          archives: 'qtbase qtdeclarative'
+          cache: 'true'
+
+      - name: Retain Qt target path
+        run: echo "VNM_WASM_QT_TARGET_PATH=$QT_ROOT_DIR" >> "$GITHUB_ENV"
+
+      - name: Restore Emscripten SDK
+        id: restore_emsdk
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ env.VNM_WASM_EMSDK_DIR }}
+          key: ${{ runner.os }}-${{ runner.arch }}-vnm-emsdk-${{ env.VNM_WASM_EMSDK_VERSION }}-${{ env.VNM_WASM_EMSDK_COMMIT }}
+
+      - name: Install prebuilt Emscripten SDK
+        if: steps.restore_emsdk.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$VNM_WASM_EMSDK_VERSION" \
+            https://github.com/emscripten-core/emsdk.git "$VNM_WASM_EMSDK_DIR"
+          test "$(git -C "$VNM_WASM_EMSDK_DIR" rev-parse HEAD)" = "$VNM_WASM_EMSDK_COMMIT"
+          "$VNM_WASM_EMSDK_DIR/emsdk" install "$VNM_WASM_EMSDK_VERSION"
+
+      - name: Activate SDK and identify compiler cache
+        id: compiler_cache
+        run: |
+          test "$(git -C "$VNM_WASM_EMSDK_DIR" rev-parse HEAD)" = "$VNM_WASM_EMSDK_COMMIT"
+          "$VNM_WASM_EMSDK_DIR/emsdk" activate "$VNM_WASM_EMSDK_VERSION"
+          source "$VNM_WASM_EMSDK_DIR/emsdk_env.sh"
+          {
+            ccache --version
+            cmake --version
+            ninja --version
+            emcc --version
+            em++ --version
+            "$VNM_WASM_EMSDK_DIR/upstream/bin/clang" --version
+            "$VNM_WASM_QT_HOST_PATH/bin/qmake" -query QT_VERSION
+            sha256sum "$(command -v emcc)" "$(command -v em++)" "$(command -v ccache)" \
+              "$VNM_WASM_EMSDK_DIR/upstream/bin/clang"
+          } | tee "$RUNNER_TEMP/wasm-compiler-cache-toolchain.txt"
+          toolchain_hash=$(sha256sum "$RUNNER_TEMP/wasm-compiler-cache-toolchain.txt" | cut -d ' ' -f 1)
+          echo "key_prefix=${RUNNER_OS}-${RUNNER_ARCH}-surface-wasm-ccache-${VNM_WASM_QT_VERSION}-${VNM_WASM_EMSDK_VERSION}-${CMAKE_BUILD_TYPE}-${toolchain_hash}-" >> "$GITHUB_OUTPUT"
+
+      - name: Restore WebAssembly compiler cache
+        id: restore_compiler_cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.compiler_cache.outputs.key_prefix }}${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ steps.compiler_cache.outputs.key_prefix }}${{ github.job }}-
+            ${{ steps.compiler_cache.outputs.key_prefix }}
+
+      - name: Reset compiler cache statistics
+        run: ccache --zero-stats
+
+      - name: Configure and build the actual browser example
+        run: |
+          source "$VNM_WASM_EMSDK_DIR/emsdk_env.sh"
+          "$VNM_WASM_QT_TARGET_PATH/bin/qt-cmake" \
+            -S examples/browser_terminal -B build-browser -G Ninja \
+            -DCMAKE_BUILD_TYPE="$CMAKE_BUILD_TYPE" \
+            -DQT_HOST_PATH="$VNM_WASM_QT_HOST_PATH" \
+            -DVNM_TERMINAL_BUILD_BROWSER_BACKEND=OFF \
+            -DVNM_TERMINAL_ENABLE_PROFILING=OFF
+          cmake --build build-browser --target browser_terminal --parallel 4
+
+      - name: Check browser build outputs
+        run: |
+          for asset in browser_terminal.html browser_terminal.js browser_terminal.wasm qtloader.js; do
+            test -s "build-browser/$asset"
+          done
+          sha256sum build-browser/browser_terminal.html build-browser/browser_terminal.js \
+            build-browser/browser_terminal.wasm build-browser/qtloader.js
+          echo 'Browser compile/link outputs verified; browser execution, presentation and workload performance are unverified.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report WebAssembly compiler cache usage
+        if: always() && steps.restore_compiler_cache.outcome == 'success'
+        run: ccache --show-stats --verbose
+
+      - name: Save WebAssembly compiler cache
+        if: always() && steps.restore_compiler_cache.outcome == 'success'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.restore_compiler_cache.outputs.cache-primary-key }}
+
+      - name: Save Emscripten SDK and sysroot cache
+        if: success() && steps.restore_emsdk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ env.VNM_WASM_EMSDK_DIR }}
+          key: ${{ steps.restore_emsdk.outputs.cache-primary-key }}

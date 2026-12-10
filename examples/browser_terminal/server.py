@@ -1,84 +1,20 @@
 #!/usr/bin/env python3
-"""Serve the browser terminal example and one native PTY per authenticated socket."""
+"""Serve browser terminal assets and a connection-scoped native terminal backend."""
 
 import argparse
 import asyncio
-import contextlib
-import errno
-import fcntl
 import json
-import os
 from pathlib import Path
 import secrets
-import signal
 import struct
-import sys
-import termios
-
-
-def shell_child(command):
-    # The fresh process owns a session; acquire its controlling terminal before exec.
-    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-    os.execvpe(command[0], command, os.environ)
-
-
-if __name__ == "__main__" and sys.argv[1:2] == ["--pty-child"]:
-    shell_child(sys.argv[2:])
-
 
 from aiohttp import WSMsgType, web
 
 
 OUTPUT_BYTES = 16_384
+INPUT_BYTES = 65_536
 MAX_MESSAGE_BYTES = 1_048_576
 MAX_PENDING_INPUT_BYTES = 4 * MAX_MESSAGE_BYTES
-PIDFD_SIGNAL_PROCESS_GROUP = 1 << 2
-
-
-def signal_retained_group(descriptor, requested_signal):
-    with contextlib.suppress(ProcessLookupError):
-        signal.pidfd_send_signal(descriptor, requested_signal, None, PIDFD_SIGNAL_PROCESS_GROUP)
-
-
-@contextlib.contextmanager
-def retain_process_group(group, session):
-    # Match the native backend's custody: retain the kernel identity across shell exit/reaping.
-    descriptor = os.open(f"/proc/{group}", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    try:
-        with os.fdopen(os.open("stat", os.O_RDONLY, dir_fd=descriptor)) as status:
-            fields = status.read().rsplit(")", 1)[1].split()
-        if int(fields[2]) != group or int(fields[3]) != session:
-            raise ProcessLookupError("The terminal process group no longer belongs to its session.")
-        signal_retained_group(descriptor, 0)
-        yield descriptor
-    finally:
-        os.close(descriptor)
-
-
-def require_process_group_signals():
-    descriptor = os.open("/proc/self", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    try:
-        signal_retained_group(descriptor, 0)
-    finally:
-        os.close(descriptor)
-
-
-async def descriptor_ready(descriptor, write=False):
-    loop = asyncio.get_running_loop()
-    ready = loop.create_future()
-    remove = loop.remove_writer if write else loop.remove_reader
-
-    def completed():
-        remove(descriptor)
-        if not ready.done():
-            ready.set_result(None)
-
-    add = loop.add_writer if write else loop.add_reader
-    add(descriptor, completed)
-    try:
-        await ready
-    finally:
-        remove(descriptor)
 
 
 def grid_size(message):
@@ -86,6 +22,15 @@ def grid_size(message):
     if not all(type(value) is int and 1 <= value <= 1_000 for value in (columns, rows)):
         raise ValueError("Terminal dimensions must be integers between 1 and 1000.")
     return columns, rows
+
+
+def cell_size(message):
+    if not isinstance(message, dict):
+        raise ValueError("The terminal cell size is invalid.")
+    width, height = message.get("width"), message.get("height")
+    if not all(type(value) is int and 1 <= value <= 2_147_483_647 for value in (width, height)):
+        raise ValueError("Terminal cell dimensions must be positive integers.")
+    return {"width": width, "height": height}
 
 
 def control_message(message):
@@ -97,44 +42,60 @@ def control_message(message):
     return control
 
 
-class Pty_session:
-    def __init__(self, process, master):
+class Native_session:
+    def __init__(self, process):
         self.process = process
-        self.master = master
-        self.ack = None
+        self.writer_lock = asyncio.Lock()
         self.pending_bytes = 0
         self.input_queue = asyncio.Queue()
         self.pending_input_bytes = 0
 
     @classmethod
-    async def start(cls, command, directory, columns, rows):
-        master, slave = os.openpty()
+    async def create(cls, backend, command, directory):
+        process = await asyncio.create_subprocess_exec(
+            str(backend), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            limit=MAX_MESSAGE_BYTES,
+        )
+        session = cls(process)
         try:
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
-            environment = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor")
-            process = await asyncio.create_subprocess_exec(
-                sys.executable, str(Path(__file__).resolve()), "--pty-child", *command,
-                stdin=slave, stdout=slave, stderr=slave, cwd=directory,
-                env=environment, start_new_session=True,
-            )
-            os.set_blocking(master, False)
-            return cls(process, master)
+            # Launch configuration comes only from the server, before browser controls.
+            await session.send_control({"type": "configure", "argv": command, "cwd": str(directory)})
         except BaseException:
-            os.close(master)
+            await session.close()
             raise
-        finally:
-            os.close(slave)
+        return session
 
-    def resize(self, columns, rows):
-        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+    async def send_packet(self, kind, data):
+        async with self.writer_lock:
+            self.process.stdin.write(struct.pack("!cI", kind, len(data)) + data)
+            await self.process.stdin.drain()
 
-    def signal_foreground(self, requested_signal):
-        try:
-            foreground = os.tcgetpgrp(self.master)
-            if foreground > 0:
-                os.killpg(foreground, requested_signal)
-        except ProcessLookupError:
-            pass
+    async def send_control(self, control):
+        data = json.dumps(control, ensure_ascii=False).encode("utf-8")
+        if len(data) > MAX_MESSAGE_BYTES:
+            raise ValueError("The native backend control packet exceeds its size limit.")
+        await self.send_packet(b"J", data)
+
+    async def receive_packet(self):
+        kind, count = struct.unpack("!cI", await self.process.stdout.readexactly(5))
+        limit = OUTPUT_BYTES if kind == b"B" else MAX_MESSAGE_BYTES
+        if kind not in (b"B", b"J") or not 1 <= count <= limit:
+            raise ValueError("The native backend packet is invalid.")
+        data = await self.process.stdout.readexactly(count)
+        if kind == b"B":
+            return data
+        message = json.loads(data)
+        if not isinstance(message, dict) or not isinstance(message.get("type"), str):
+            raise ValueError("The native backend control packet is invalid.")
+        return message
+
+    async def expect_control(self, kind):
+        message = await asyncio.wait_for(self.receive_packet(), 10)
+        if isinstance(message, dict) and message["type"] == "error":
+            raise ValueError(message["message"])
+        if not isinstance(message, dict) or message["type"] != kind:
+            raise ValueError(f"The native backend did not report {kind}.")
+        return message
 
     def enqueue_input(self, data):
         if self.pending_input_bytes + len(data) > MAX_PENDING_INPUT_BYTES:
@@ -143,81 +104,63 @@ class Pty_session:
         self.input_queue.put_nowait(data)
 
     async def input(self):
-        # Output acknowledgements must remain readable while a paste waits for the PTY.
         while True:
-            remaining = memoryview(await self.input_queue.get())
-            while remaining:
-                try:
-                    written = os.write(self.master, remaining)
-                    self.pending_input_bytes -= written
-                    remaining = remaining[written:]
-                except BlockingIOError:
-                    await descriptor_ready(self.master, write=True)
+            data = await self.input_queue.get()
+            for offset in range(0, len(data), INPUT_BYTES):
+                chunk = data[offset:offset + INPUT_BYTES]
+                await self.send_packet(b"B", chunk)
+                self.pending_input_bytes -= len(chunk)
 
-    def acknowledge(self, byte_count):
-        if type(byte_count) is not int or byte_count != self.pending_bytes or self.ack is None:
+    async def acknowledge(self, byte_count):
+        if type(byte_count) is not int or byte_count == 0 or byte_count != self.pending_bytes:
             raise ValueError("The terminal output acknowledgement is invalid.")
         self.pending_bytes = 0
-        self.ack.set_result(None)
-        self.ack = None
+        await self.send_control({"type": "ack", "bytes": byte_count})
 
     async def output(self, socket):
         while True:
-            try:
-                data = os.read(self.master, OUTPUT_BYTES)
-            except BlockingIOError:
-                await descriptor_ready(self.master)
+            message = await self.receive_packet()
+            if isinstance(message, bytes):
+                if self.pending_bytes:
+                    raise ValueError("The native backend exceeded its output allowance.")
+                self.pending_bytes = len(message)
+                await socket.send_bytes(message)
+                # Continue reading controls: resize completion can unblock a
+                # browser that has paused ingress and withheld byte credit.
                 continue
-            except OSError as error:
-                # Linux reports the final slave close as EIO rather than a zero-byte read.
-                if error.errno != errno.EIO:
-                    raise
-                break
-            if not data:
-                break
-            self.pending_bytes = len(data)
-            self.ack = asyncio.get_running_loop().create_future()
-            acknowledged = self.ack
-            await socket.send_bytes(data)
-            await acknowledged
-        code = await self.process.wait()
-        await socket.send_json({"type": "exit", "code": code})
-        await socket.close()
-
-    async def stop(self):
-        groups = {self.process.pid}
-        foreground = os.tcgetpgrp(self.master)
-        if foreground > 0:
-            groups.add(foreground)
-        with contextlib.ExitStack() as ownership:
-            retained = []
-            for group in groups:
-                try:
-                    retained.append(ownership.enter_context(retain_process_group(group, self.process.pid)))
-                except (FileNotFoundError, ProcessLookupError):
-                    continue
-            for descriptor in retained:
-                signal_retained_group(descriptor, signal.SIGHUP)
-            try:
-                await asyncio.wait_for(self.process.wait(), 1)
-            except TimeoutError:
-                pass
-            finally:
-                # Foreground jobs may ignore HUP even when the shell has already exited.
-                for descriptor in retained:
-                    signal_retained_group(descriptor, signal.SIGKILL)
-            await self.process.wait()
+            if message["type"] not in ("resized", "exit", "error"):
+                raise ValueError("The native backend sent an unexpected control message.")
+            if message["type"] == "exit" and self.pending_bytes:
+                raise ValueError("The native backend exited with unacknowledged output.")
+            await socket.send_json(message)
+            if message["type"] in ("exit", "error"):
+                await socket.close()
+                return
 
     async def close(self):
+        self.process.stdin.close()
+
+        async def retire():
+            # EOF revokes native callbacks. Keep draining bounded chunks so
+            # shutdown callbacks cannot block on a full stdout pipe.
+            while await self.process.stdout.read(INPUT_BYTES):
+                pass
+            await self.process.wait()
+
         try:
-            await self.stop()
-        finally:
-            os.close(self.master)
+            await asyncio.wait_for(retire(), 5)
+        except TimeoutError:
+            if self.process.returncode is None:
+                try:
+                    self.process.kill()
+                except ProcessLookupError:
+                    pass
+            await self.process.wait()
 
 
 class Development_server:
-    def __init__(self, directory, command, working_directory, port):
-        require_process_group_signals()
+    def __init__(self, directory, backend, command, working_directory, port):
+        self.backend = backend
         self.directory = directory
         self.command = command
         self.working_directory = working_directory
@@ -257,15 +200,18 @@ class Development_server:
                     or not secrets.compare_digest(supplied_token, self.token)):
                 await socket.close(code=1008, message=b"Invalid development capability.")
                 return socket
-            await socket.send_json({"type": "ready"})
+            session = await Native_session.create(self.backend, self.command, self.working_directory)
+            await socket.send_json(await session.expect_control("ready"))
             message = control_message(await socket.receive(timeout=10))
             if message["type"] != "start":
                 raise ValueError("A terminal start request was expected.")
             columns, rows = grid_size(message)
-            session = await Pty_session.start(
-                self.command, self.working_directory, columns, rows,
-            )
-            await socket.send_json({"type": "started"})
+            cell = message.get("cell_pixel_size")
+            await session.send_control({
+                "type": "start", "columns": columns, "rows": rows,
+                "cell_pixel_size": None if cell is None else cell_size(cell),
+            })
+            await socket.send_json(await session.expect_control("started"))
             tasks = [
                 asyncio.create_task(session.output(socket)),
                 asyncio.create_task(session.input()),
@@ -274,7 +220,7 @@ class Development_server:
             completed, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in completed:
                 task.result()
-        except (ValueError, OSError, TimeoutError) as error:
+        except (ValueError, OSError, TimeoutError, asyncio.IncompleteReadError) as error:
             if not socket.closed:
                 await socket.send_json({"type": "error", "message": str(error)})
                 await socket.close(code=1011)
@@ -299,20 +245,21 @@ class Development_server:
             control = control_message(message)
             kind = control["type"]
             if kind == "ack":
-                session.acknowledge(control.get("bytes"))
+                await session.acknowledge(control.get("bytes"))
             elif kind == "resize":
                 columns, rows = grid_size(control)
                 resize_id = control.get("id")
                 if not isinstance(resize_id, str) or not resize_id.isascii() or not resize_id.isdecimal():
                     raise ValueError("The terminal resize identifier is invalid.")
-                session.resize(columns, rows)
-                await socket.send_json({
-                    "type": "resized", "id": resize_id, "columns": columns, "rows": rows,
+                await session.send_control({
+                    "type": "resize", "id": resize_id, "columns": columns, "rows": rows,
                 })
             elif kind == "interrupt":
-                session.signal_foreground(signal.SIGINT)
+                await session.send_control({"type": "interrupt"})
             elif kind == "terminate":
-                await session.stop()
+                await session.send_control({"type": "terminate"})
+            elif kind == "cell_size":
+                await session.send_control({"type": "cell_size", **cell_size(control)})
             else:
                 raise ValueError("The terminal control message is unknown.")
 
@@ -332,24 +279,26 @@ class Development_server:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", required=True, type=Path, help="directory of the Wasm build")
+    parser.add_argument("--backend", required=True, type=Path, help="prebuilt browser_terminal_backend executable")
     parser.add_argument("--cwd", type=Path, default=Path.cwd(), help="shell working directory")
     parser.add_argument("--port", type=int, default=8765, help="loopback HTTP and WebSocket port")
-    parser.add_argument("command", nargs=argparse.REMAINDER, help="shell command after -- (default: /bin/sh -i)")
+    parser.add_argument("command", nargs=argparse.REMAINDER, help="native command after --")
     arguments = parser.parse_args()
     command = arguments.command
     if command[:1] == ["--"]:
         command = command[1:]
-    command = command or ["/bin/sh", "-i"]
+    if not command:
+        parser.error("name the native command after --")
     directory = arguments.directory.resolve(strict=True)
+    backend = arguments.backend.resolve(strict=True)
     working_directory = arguments.cwd.resolve(strict=True)
     if not (directory / "browser_terminal.html").is_file():
         parser.error("--directory must contain browser_terminal.html from the Wasm build")
+    if not backend.is_file():
+        parser.error("--backend must name the prebuilt browser_terminal_backend executable")
     if not working_directory.is_dir() or not 1 <= arguments.port <= 65535:
         parser.error("--cwd must be a directory and --port must be between 1 and 65535")
-    try:
-        server = Development_server(directory, command, working_directory, arguments.port)
-    except (AttributeError, OSError) as error:
-        parser.error(f"Linux retained process-group signals are required: {error}")
+    server = Development_server(directory, backend, command, working_directory, arguments.port)
     print(f"Open {server.origin}/browser_terminal.html#{server.token}", flush=True)
     web.run_app(server.application(), host="127.0.0.1", port=arguments.port, access_log=None, print=None)
 

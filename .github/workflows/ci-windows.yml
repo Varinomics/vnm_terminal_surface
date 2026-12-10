@@ -98,6 +98,15 @@ jobs:
           cache: 'true'
           aqtsource: 'git+https://github.com/miurahr/aqtinstall.git@8c3695d4a4e1ceabf6a74dc6c79681656dc6b74b'
 
+      - name: Install browser bridge test dependency
+        shell: pwsh
+        run: |
+          $bridgePython = Join-Path $env:RUNNER_TEMP 'vnm-browser-python'
+          python -m venv $bridgePython
+          $bridgePython = Join-Path $bridgePython 'Scripts/python.exe'
+          & $bridgePython -m pip install aiohttp
+          "VNM_BROWSER_PYTHON=$bridgePython" >> $env:GITHUB_ENV
+
       # Hosted CMake has no FASTBuild generator; Ninja supports compiler launchers.
       - name: Configure CMake
         shell: cmd
@@ -112,6 +121,8 @@ jobs:
             -DCMAKE_POLICY_DEFAULT_CMP0141=NEW ^
             -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded ^
             -DVNM_TERMINAL_BUILD_BENCHMARKS=OFF ^
+            -DVNM_TERMINAL_BUILD_BROWSER_BACKEND=ON ^
+            -DPython3_EXECUTABLE="%VNM_BROWSER_PYTHON%" ^
             -DVNM_TERMINAL_ENABLE_PROFILING=OFF ^
             -DBUILD_TESTING=ON
 

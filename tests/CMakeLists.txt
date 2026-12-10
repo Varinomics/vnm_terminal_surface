@@ -520,6 +520,11 @@ set_tests_properties(
 
 add_executable(vnm_terminal_qt_metrics
     qt_metrics/qt_metrics_tests.cpp
+    ../examples/browser_terminal/browser_metrics.cpp
+)
+
+target_include_directories(vnm_terminal_qt_metrics PRIVATE
+    ../examples/browser_terminal
 )
 
 target_link_libraries(vnm_terminal_qt_metrics PRIVATE

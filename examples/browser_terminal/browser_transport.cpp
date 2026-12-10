@@ -97,10 +97,16 @@ term::Terminal_backend_result Browser_transport::start(
             QStringLiteral("The terminal output budget cannot hold a server frame."));
     }
     const auto grid = *config.initial_grid_size;
+    QJsonValue cell = QJsonValue::Null;
+    if (m_cell_pixel_size) {
+        cell = QJsonObject{{QStringLiteral("width"), m_cell_pixel_size->width},
+                           {QStringLiteral("height"), m_cell_pixel_size->height}};
+    }
     if (!send_control({
             {QStringLiteral("type"), QStringLiteral("start")},
             {QStringLiteral("columns"), grid.columns},
             {QStringLiteral("rows"), grid.rows},
+            {QStringLiteral("cell_pixel_size"), cell},
         }))
     {
         return term::backend_reject(term::Terminal_backend_error_code::START_FAILED,
@@ -114,6 +120,35 @@ term::Terminal_backend_result Browser_transport::start(
 bool Browser_transport::accepts_input() const
 {
     return !m_stopping && (m_state == State::STARTING || m_state == State::RUNNING);
+}
+
+std::optional<term::terminal_cell_pixel_size_t> Browser_transport::fixed_cell_pixel_size() const
+{
+    return m_fixed_cell_pixel_size;
+}
+
+bool Browser_transport::owns_screen_buffers() const
+{
+    return m_owns_screen_buffers;
+}
+
+term::Terminal_backend_result Browser_transport::set_cell_pixel_size(term::terminal_cell_pixel_size_t size)
+{
+    if (!term::is_valid_cell_pixel_size(size) || m_state == State::CLOSED) {
+        return term::backend_reject(term::Terminal_backend_error_code::RESIZE_FAILED,
+            QStringLiteral("The terminal cell size is invalid or the connection is closed."));
+    }
+    if ((m_state == State::STARTING || m_state == State::RUNNING) && !send_control({
+            {QStringLiteral("type"), QStringLiteral("cell_size")},
+            {QStringLiteral("width"), size.width},
+            {QStringLiteral("height"), size.height},
+        }))
+    {
+        return term::backend_reject(term::Terminal_backend_error_code::RESIZE_FAILED,
+            QStringLiteral("Could not update the remote terminal cell size."));
+    }
+    m_cell_pixel_size = size;
+    return term::backend_accept();
 }
 
 term::Terminal_backend_result Browser_transport::write(QByteArray bytes)
@@ -232,6 +267,7 @@ void Browser_transport::receive(const EmscriptenWebSocketMessageEvent& event)
         return;
     }
     m_unacknowledged_output = event.numBytes;
+    emit output_received((quint64)event.numBytes);
     m_pending_output = QByteArray(reinterpret_cast<const char*>(event.data), event.numBytes);
     deliver_output();
 }
@@ -240,7 +276,30 @@ void Browser_transport::receive_control(const QJsonObject& message)
 {
     const QString type = message.value(QStringLiteral("type")).toString();
     if (type == QStringLiteral("ready") && m_state == State::CONNECTING) {
+        const auto fixed = message.value(QStringLiteral("fixed_cell_pixel_size"));
+        if (!message.value(QStringLiteral("owns_screen_buffers")).isBool() ||
+            message.value(QStringLiteral("backend")).toString().isEmpty() ||
+            (!fixed.isNull() && !fixed.isObject()))
+        {
+            fail(QStringLiteral("The terminal backend capabilities are invalid."));
+            return;
+        }
+        if (fixed.isObject()) {
+            const auto cell = fixed.toObject();
+            const term::terminal_cell_pixel_size_t size{
+                cell.value(QStringLiteral("width")).toInt(),
+                cell.value(QStringLiteral("height")).toInt()};
+            if (!term::is_valid_cell_pixel_size(size)) {
+                fail(QStringLiteral("The terminal backend cell size is invalid."));
+                return;
+            }
+            m_fixed_cell_pixel_size = size;
+        }
+        m_owns_screen_buffers = message.value(QStringLiteral("owns_screen_buffers")).toBool();
+        // Terminal_session reads these declarations during construction, before
+        // start(). Publish authentication only after both are established.
         m_state = State::AUTHENTICATED;
+        emit session_metadata(message);
         emit authenticated();
         return;
     }
@@ -252,25 +311,51 @@ void Browser_transport::receive_control(const QJsonObject& message)
         bool valid_id = false;
         const auto id = message.value(QStringLiteral("id")).toString().toULongLong(&valid_id);
         const auto found = m_resizes.find(id);
+        const auto error = message.value(QStringLiteral("error"));
         if (!valid_id || found == m_resizes.end() ||
             message.value(QStringLiteral("columns")).toInt() != found->second.grid_size.columns ||
-            message.value(QStringLiteral("rows")).toInt() != found->second.grid_size.rows)
+            message.value(QStringLiteral("rows")).toInt() != found->second.grid_size.rows ||
+            !message.value(QStringLiteral("superseded")).isBool() ||
+            (!error.isNull() && !error.isString()))
         {
             fail(QStringLiteral("The terminal server acknowledged a different resize."));
             return;
         }
         const auto request = found->second;
         m_resizes.erase(found);
-        m_callbacks->resize_completed({request, term::backend_accept(), false});
+        const auto result = error.isString()
+            ? term::backend_reject(term::Terminal_backend_error_code::RESIZE_FAILED, error.toString())
+            : term::backend_accept();
+        m_callbacks->resize_completed({
+            request, result, message.value(QStringLiteral("superseded")).toBool()});
         return;
     }
     if (type == QStringLiteral("exit") && m_state == State::RUNNING &&
         message.value(QStringLiteral("code")).isDouble() && m_unacknowledged_output == 0)
     {
-        m_state = State::CLOSED;
         const int code = message.value(QStringLiteral("code")).toInt();
-        const auto reason = m_stopping
-            ? term::Terminal_exit_reason::TERMINATED : term::Terminal_exit_reason::EXITED;
+        const QString reported_reason = message.value(QStringLiteral("reason")).toString();
+        term::Terminal_exit_reason reason;
+        if (reported_reason == QStringLiteral("exited")) {
+            reason = term::Terminal_exit_reason::EXITED;
+        }
+        else
+        if (reported_reason == QStringLiteral("interrupted")) {
+            reason = term::Terminal_exit_reason::INTERRUPTED;
+        }
+        else
+        if (reported_reason == QStringLiteral("terminated")) {
+            reason = term::Terminal_exit_reason::TERMINATED;
+        }
+        else
+        if (reported_reason == QStringLiteral("failed_to_start")) {
+            reason = term::Terminal_exit_reason::FAILED_TO_START;
+        }
+        else {
+            fail(QStringLiteral("The terminal backend exit reason is invalid."));
+            return;
+        }
+        m_state = State::CLOSED;
         m_callbacks->process_exited({reason, code});
         return;
     }

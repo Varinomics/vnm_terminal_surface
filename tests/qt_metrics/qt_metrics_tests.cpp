@@ -1,3 +1,4 @@
+#include "browser_metrics.h"
 #include "vnm_terminal/internal/qt_grid_metrics_provider.h"
 #include "vnm_terminal/internal/terminal_resize_controller.h"
 #include "vnm_terminal/internal/terminal_session.h"
@@ -201,6 +202,12 @@ public:
         }
         m_callbacks.output_received(std::move(bytes));
         return true;
+    }
+
+    void emit_exit(int code)
+    {
+        running = false;
+        m_callbacks.process_exited({term::Terminal_exit_reason::EXITED, code});
     }
 
     bool                       running = false;
@@ -867,6 +874,95 @@ bool check_runtime_metric_object(
     return ok;
 }
 
+bool test_browser_metrics_evidence_boundaries()
+{
+    bool ok = true;
+
+    QQuickWindow window;
+    window.resize(360, 180);
+    VNM_TerminalSurface surface;
+    surface.setParentItem(window.contentItem());
+    surface.setSize(window.size());
+    Browser_metrics metrics(surface, window, false);
+
+    const QJsonObject initial = metrics.snapshot();
+    const QJsonObject initial_backend = initial.value(QStringLiteral("backend")).toObject();
+    ok &= check(initial_backend.value(QStringLiteral("exit_code")).isNull(),
+        "browser metrics leave an unobserved exit unavailable");
+    ok &= check(initial_backend.value(QStringLiteral("session_metadata")).isNull(),
+        "browser metrics do not invent unauthenticated backend metadata");
+
+    auto               backend     = std::make_unique<Recording_backend>();
+    Recording_backend* backend_ptr = backend.get();
+    const bool started = term::VNM_TerminalSurface_render_bridge::start_backend_terminal(
+        surface,
+        std::move(backend),
+        {QStringLiteral("browser-metrics-fixture")}).accepted;
+    if (!check(started, "browser metrics fixture starts a controlled backend")) {
+        return false;
+    }
+
+    const QByteArray output = QByteArrayLiteral("controlled output\r\n");
+    metrics.record_received_output(static_cast<quint64>(output.size()));
+    ok &= check(backend_ptr->emit_output(output), "browser metrics fixture emits output");
+    term::VNM_TerminalSurface_render_bridge::drain_backend_callback_events(surface);
+
+    const QJsonObject session_metadata{{QStringLiteral("backend"), QStringLiteral("test_fixture")}};
+    metrics.record_session_metadata(session_metadata);
+    metrics.record_host_error(QStringLiteral("controlled connection error"));
+
+    // Probe the recorder's integer boundary without allocating a multi-petabyte
+    // terminal payload. These are synthetic accounting inputs, not throughput.
+    constexpr quint64 k_large_count = (quint64{1} << 53) + 1;
+    metrics.record_received_output(k_large_count);
+    ok &= check(QMetaObject::invokeMethod(&window, "frameSwapped", Qt::DirectConnection),
+        "browser metrics can observe the synthetic Qt presentation proxy signal");
+    backend_ptr->emit_exit(17);
+    term::VNM_TerminalSurface_render_bridge::drain_backend_callback_events(surface);
+
+    const QJsonObject report = metrics.snapshot();
+    const QJsonObject report_backend = report.value(QStringLiteral("backend")).toObject();
+    const QJsonObject received = report_backend.value(QStringLiteral("received_output")).toObject();
+    ok &= check(received.value(QStringLiteral("bytes")).toString() ==
+        QString::number(k_large_count + static_cast<quint64>(output.size())),
+        "browser byte counters survive the JSON double precision boundary");
+    ok &= check(received.value(QStringLiteral("packets")).toString() == QStringLiteral("2"),
+        "browser transport packets are counted separately from renderer frames");
+    ok &= check(report_backend.value(QStringLiteral("session_metadata")).toObject() == session_metadata,
+        "browser metrics preserve authenticated backend capability metadata");
+    ok &= check(report_backend.value(QStringLiteral("process_started_observed")).toBool(),
+        "browser metrics observe the real surface session start");
+    ok &= check(report_backend.value(QStringLiteral("process_exited_observed")).toBool() &&
+        report_backend.value(QStringLiteral("exit_code")).toInt() == 17,
+        "browser metrics retain the backend exit disposition");
+    ok &= check(report.value(QStringLiteral("errors")).toObject()
+        .value(QStringLiteral("host_error_events")).toString() == QStringLiteral("1"),
+        "browser metrics retain host connection failures");
+    ok &= check(report.value(QStringLiteral("presentation")).toObject()
+        .value(QStringLiteral("count")).toString() == QStringLiteral("1"),
+        "the Qt presentation proxy remains separate from transport accounting");
+    const QJsonObject measurement = report.value(QStringLiteral("measurement")).toObject();
+    ok &= check(!measurement.value(QStringLiteral("final_display_drain_verified")).toBool() &&
+        !measurement.value(QStringLiteral("physical_scanout_verified")).toBool() &&
+        measurement.value(QStringLiteral("benchmark_result")).toString() == QStringLiteral("unverified"),
+        "process exit and Qt proxy signals do not verify final pixels or benchmark success");
+    ok &= check(!report.value(QStringLiteral("qsg_atlas")).toObject().isEmpty() &&
+        !report.value(QStringLiteral("render_invalidation")).toObject().isEmpty() &&
+        !report.value(QStringLiteral("backend_drain")).toObject().isEmpty() &&
+        !report.value(QStringLiteral("retained_history")).toObject().isEmpty(),
+        "browser reports include all shared diagnostic sections");
+
+    Browser_metrics local_metrics(surface, window, true);
+    const QJsonObject local_received = local_metrics.snapshot()
+        .value(QStringLiteral("backend")).toObject()
+        .value(QStringLiteral("received_output")).toObject();
+    ok &= check(!local_received.value(QStringLiteral("available")).toBool() &&
+        local_received.value(QStringLiteral("bytes")).isNull() &&
+        !local_received.value(QStringLiteral("unavailable_reason")).toString().isEmpty(),
+        "browser-local Wasmer does not report unobserved WebSocket bytes as zero");
+    return ok;
+}
+
 bool test_diagnostics_metrics_json(QGuiApplication& app)
 {
     bool ok = true;
@@ -1324,6 +1420,7 @@ int main(int argc, char** argv)
     ok &= test_surface_publication(app, observed_dpr);
     ok &= test_controller_with_real_provider(app, observed_dpr);
     ok &= test_surface_reports_device_pixel_cell(app, observed_dpr);
+    ok &= test_browser_metrics_evidence_boundaries();
     ok &= test_diagnostics_metrics_json(app);
     ok &= test_font_advance_policies();
     ok &= test_public_font_metrics_replicates_internal();

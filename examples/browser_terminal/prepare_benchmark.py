@@ -18,33 +18,39 @@ BROWSER_ASSETS = (
 
 
 def host_blockers():
-    if sys.platform != "linux":
-        return ["Run preparation and server.py in Linux, including a compatible WSL environment."]
+    if sys.platform not in ("linux", "win32"):
+        return ["This preparation check verifies Linux and Windows native executables."]
     if sys.version_info < (3, 11):
         return ["server.py requires Python 3.11 or newer."]
     try:
-        # Reuse the server's capability probe so preparation follows its host contract.
-        import server
-
-        server.require_process_group_signals()
-    except (ImportError, AttributeError, OSError) as error:
-        return [f"The server's Python or retained process-group prerequisite is unavailable: {error}"]
+        import aiohttp
+    except ImportError as error:
+        return [f"The server's aiohttp prerequisite is unavailable: {error}"]
     return []
 
 
-def prepare(directory, producer, report, port):
+def executable_blockers(path, name):
+    if not path.is_file():
+        return [f"The prebuilt {name} executable is missing: {path}"]
+    blockers = []
+    with path.open("rb") as executable:
+        signature = executable.read(4)
+    if sys.platform == "linux" and signature != b"\x7fELF":
+        blockers.append(f"Use the Linux ELF build of {name}: {path}")
+    if sys.platform == "win32" and not signature.startswith(b"MZ"):
+        blockers.append(f"Use the Windows executable build of {name}: {path}")
+    if sys.platform != "win32" and not os.access(path, os.X_OK):
+        blockers.append(f"The executable does not have execute permission: {path}")
+    return blockers
+
+
+def prepare(directory, backend, producer, report, port):
     blockers = host_blockers()
     missing_assets = [name for name in BROWSER_ASSETS if not (directory / name).is_file()]
     if missing_assets:
         blockers.append(f"Browser build assets are missing: {', '.join(missing_assets)}")
-    if not producer.is_file():
-        blockers.append(f"The prebuilt ig2g2025-benchmark executable is missing: {producer}")
-    else:
-        with producer.open("rb") as executable:
-            if executable.read(4) != b"\x7fELF":
-                blockers.append("Use the Linux ELF build of the source-built ig2g2025-benchmark workload.")
-        if not os.access(producer, os.X_OK):
-            blockers.append(f"The workload does not have execute permission: {producer}")
+    blockers.extend(executable_blockers(backend, "browser_terminal_backend"))
+    blockers.extend(executable_blockers(producer, "ig2g2025-benchmark"))
     if not report.parent.is_dir():
         blockers.append(f"Create the run's artifact directory before preparation: {report.parent}")
     if report.exists():
@@ -52,31 +58,39 @@ def prepare(directory, producer, report, port):
 
     command = [
         sys.executable, str(Path(__file__).with_name("server.py").resolve()),
-        "--directory", str(directory), "--cwd", str(producer.parent), "--port", str(port),
+        "--directory", str(directory), "--backend", str(backend),
+        "--cwd", str(producer.parent), "--port", str(port),
         "--", str(producer), "--benchmark-sixel", "--wait-start", "--report", str(report),
     ]
+    command_shell = "PowerShell" if sys.platform == "win32" else "POSIX shell"
+    command_text = ("& " + " ".join("'" + part.replace("'", "''") + "'" for part in command)
+                    if sys.platform == "win32" else shlex.join(command))
     return {
         "workload": "ig2g2025-benchmark (source-built shortened Impulse GERP 2025)",
         "preparation": "blocked" if blockers else "checked",
         "benchmark_result": "not_run",
         "blockers": blockers,
         "not_checked": [
-            "Producer Qt/OpenGL runtime, binary provenance and workload output.",
+            "Native helper, ConPTY deployment and producer Qt/OpenGL runtime or binary provenance.",
+            "Native process launch, workload output and terminal transport behavior.",
             "Browser capabilities, terminal geometry, rendered frames and performance.",
         ],
         "producer_executable": str(producer),
+        "backend_executable": str(backend),
         "producer_report": str(report),
         "browser_build_directory": str(directory),
         "topology": "loopback",
         "server_argv": command if not blockers else None,
-        "server_command": shlex.join(command) if not blockers else None,
+        "server_command_shell": command_shell,
+        "server_command": command_text if not blockers else None,
     }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", required=True, type=Path, help="directory of a completed browser build")
-    parser.add_argument("--producer", required=True, type=Path, help="prebuilt Linux ig2g2025-benchmark executable")
+    parser.add_argument("--backend", required=True, type=Path, help="prebuilt native browser_terminal_backend executable")
+    parser.add_argument("--producer", required=True, type=Path, help="prebuilt native ig2g2025-benchmark executable")
     parser.add_argument("--report", required=True, type=Path, help="fresh producer JSON path in an existing directory")
     parser.add_argument("--port", type=int, default=8765, help="loopback HTTP and WebSocket port")
     arguments = parser.parse_args()
@@ -84,7 +98,7 @@ def main():
         parser.error("--port must be between 1 and 65535")
     try:
         preparation = prepare(
-            arguments.directory.resolve(), arguments.producer.resolve(),
+            arguments.directory.resolve(), arguments.backend.resolve(), arguments.producer.resolve(),
             arguments.report.resolve(), arguments.port,
         )
     except OSError as error:

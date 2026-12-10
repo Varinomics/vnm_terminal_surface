@@ -37,6 +37,7 @@ option(VNM_TERMINAL_SURFACE_BUILD_FULL
     ON)
 option(VNM_TERMINAL_BUILD_REQUIRED_READINESS "Build vnm_terminal_surface readiness validation gates" OFF)
 option(VNM_TERMINAL_BUILD_BENCHMARKS "Build vnm_terminal_surface benchmark executables" OFF)
+option(VNM_TERMINAL_BUILD_BROWSER_BACKEND "Build the native browser terminal backend companion" OFF)
 option(VNM_TERMINAL_ENABLE_PROFILING "Compile vnm_terminal_surface profile scope instrumentation" OFF)
 option(VNM_TERMINAL_SANITIZE_ADDRESS
     "Build vnm_terminal_surface and its tests with AddressSanitizer (our code only, not Qt/FetchContent deps)"
@@ -696,6 +697,32 @@ endif()
 
 if(VNM_TERMINAL_BUILD_BENCHMARKS)
     add_subdirectory(benchmarks)
+endif()
+
+if(VNM_TERMINAL_BUILD_BROWSER_BACKEND)
+    if(NOT VNM_TERMINAL_SURFACE_BUILD_FULL)
+        message(FATAL_ERROR "The browser backend requires VNM_TERMINAL_SURFACE_BUILD_FULL=ON")
+    endif()
+    add_executable(browser_terminal_backend examples/browser_terminal/native_backend.cpp)
+    target_link_libraries(browser_terminal_backend PRIVATE vnm_terminal_surface::vnm_terminal_surface)
+    set_target_properties(browser_terminal_backend PROPERTIES AUTOMOC OFF)
+    if(WIN32)
+        vnm_terminal_deploy_conpty(browser_terminal_backend)
+        add_custom_command(TARGET browser_terminal_backend POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                $<TARGET_RUNTIME_DLLS:browser_terminal_backend>
+                $<TARGET_FILE_DIR:browser_terminal_backend>
+            COMMAND_EXPAND_LISTS)
+    endif()
+    if(vnm_terminal_surface_testing_enabled AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+        find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+        add_test(NAME vnm_terminal_browser_native_bridge
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/browser_terminal/native_bridge_tests.py"
+                --backend "$<TARGET_FILE:browser_terminal_backend>")
+        set_tests_properties(vnm_terminal_browser_native_bridge PROPERTIES
+            TIMEOUT 90 LABELS "browser;backend;transport")
+    endif()
 endif()
 
 if(vnm_terminal_surface_testing_enabled)
