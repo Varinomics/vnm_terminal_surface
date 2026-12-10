@@ -152,6 +152,38 @@ test("ordinary original work needs no per-PR administrative ledger; a CLA cannot
     assert.equal(await checker.review_material(api, REPOSITORY, pull, controls(), [saved]), false);
 });
 
+test("the PR template requires an unambiguous material-origin selection and preserves import review", async () => {
+    const template = fs.readFileSync(path.resolve(__dirname, "../../.github/pull_request_template.md"), "utf8");
+    const original = template.replace("- [ ] Original changes only", "- [X] Original changes only");
+    const imported = template.replace("- [ ] Includes imported or adapted material", "- [x] Includes imported or adapted material");
+    const pull = pr();
+    const approved = { state: "APPROVED", commit_id: pull.head.sha,
+        user: { id: AUTHOR_B, login: "author-b" } };
+    const api = { request: async (method, route) => route.includes("/contents/")
+        ? { type: "file" } : { permission: "write" }, list: async () => [approved] };
+    const review = async body => checker.review_material(api, REPOSITORY, { ...pull, body }, controls(), []);
+
+    assert.equal(await review(template), false);
+    assert.equal(await review(original), true);
+    assert.equal(await review(original.replace("- [ ] Includes", "- [x] Includes")), false);
+    assert.equal(await review(`${original}\nMaterial origin: imported-or-adapted\n`), false);
+    assert.equal(await review(original.replace("## Material origin", "## Example")), false);
+    const example = ["````markdown", original, "```", "Material origin: original", "````"].join("\n");
+    assert.equal(await review(example), false);
+    assert.equal(await review(`<!--\n${original}\n-->`), false);
+    assert.equal(await review("Document the `<!--` marker.\n\n" + original), true);
+    assert.equal(await review(`${original}\n\n${example}\n\n> Material origin: imported-or-adapted\n`), true);
+    assert.equal(await review(imported), false);
+    const with_provenance = imported.replace("Provenance records: None", "Provenance records: THIRD_PARTY/example.toml");
+    assert.equal(await review(with_provenance), true);
+    assert.equal(await review(with_provenance.replace("THIRD_PARTY/", "../")), false);
+
+    api.request = async () => { throw Object.assign(new Error("Missing provenance file"), { status: 404 }); };
+    assert.equal(await review(with_provenance), false);
+    api.request = async () => { throw Object.assign(new Error("GitHub unavailable"), { status: 503 }); };
+    await assert.rejects(review(with_provenance), /GitHub unavailable/);
+});
+
 test("a sole maintainer's genuine current-head import-review comment is viable; another author cannot approve it", async () => {
     const pull = pr();
     const review = await receipt(event(51003, AUTHOR_A, `/cla review imports ${pull.head.sha}`));
@@ -429,7 +461,7 @@ test("repository-specific receipt is not upgraded or shared, and owner/custodian
     assert.throws(() => checker.validate_receipt({ ...old, scope: { id: checker.SHARED_SCOPE.id } },
         shared_controls(), TEXTS), /cannot acquire cross-project scope/);
     const newer = await shared_receipt();
-    await assert.rejects(receipt(event(61002, AUTHOR_A, "/cla agree individual v1.2")), /shared signing pull request/);
+    await assert.rejects(receipt(event(61002, AUTHOR_A, "/cla agree individual v1.2")), /cross-project agreement.*signing link/);
     assert.throws(() => checker.validate_receipt({ ...newer, repository_id: REPOSITORY_ID },
         adopting_controls(), TEXTS), /canonical source identity/);
 });
@@ -460,6 +492,7 @@ function shared_repository_api(source_receipts = [])
     const receipts = new Map([[SHARED_REPOSITORY, source_receipts], [SHARED_CONSUMER, []]]);
     const rulesets = new Map();
     const statuses = new Map();
+    const history = [];
     const calls = [];
     const encode = value => ({ encoding: "base64", content: Buffer.from(JSON.stringify(value)).toString("base64") });
     const rule = (generation, shared) => ({ name: "Synthetic contribution gate", target: "branch", enforcement: "active",
@@ -495,7 +528,10 @@ function shared_repository_api(source_receipts = [])
                 if (method === "PUT") { rulesets.set(key, structuredClone(body)); }
                 return structuredClone(rulesets.get(key));
             }
-            if (suffix.startsWith("/git/ref/heads/")) { return { object: { sha: `snapshot-${registry.generation}` } }; }
+            if (suffix.startsWith("/git/ref/heads/")) {
+                const sha = checker.sha256(JSON.stringify([registry.generation, receipts.get(repository)])).slice(0, 40);
+                return { object: { sha } };
+            }
             if (suffix.startsWith("/contents/coverage.json")) {
                 if (method === "PUT") {
                     assert.equal(body.sha, `control-${registry.generation}`);
@@ -510,18 +546,24 @@ function shared_repository_api(source_receipts = [])
                         sha: String(index) })) };
             }
             if (suffix.startsWith("/git/blobs/")) { return encode(receipts.get(repository)[Number(suffix.split("/").at(-1))]); }
-            if (suffix.startsWith("/statuses/")) { statuses.set(`${repository}:${body.context}`, body.state); return {}; }
+            if (suffix === `/commits/${pr().head.sha}/statuses?per_page=100`) { return history; }
+            if (suffix.startsWith("/statuses/")) {
+                statuses.set(`${repository}:${body.context}`, body.state);
+                history.unshift({ ...body, creator: { id: 41898282 } });
+                return {};
+            }
             if (suffix.startsWith("/pulls/")) { return pr(); }
             if (method === "POST" && suffix.endsWith("/comments")) { return {}; }
             throw new Error(`Unexpected synthetic API call ${method} ${route}`);
         }
     };
-    return { api, registries, rulesets, statuses, calls, rule };
+    return { api, registries, rulesets, statuses, calls, rule, receipts, history };
 }
 
 test("actual checker reads the canonical source and posts distinct shared coverage while preserving local material review", async () => {
     const fixture = shared_repository_api([await shared_receipt()]);
     assert.equal(await checker.check_repository(fixture.api, SHARED_CONSUMER, null, "https://example.invalid/run"), true);
+    assert.equal(fixture.calls.some(call => call.method === "POST" && call.route.endsWith("/comments")), false);
     for (const context of [...checker.status_contexts(0), checker.shared_status_context(0)]) {
         assert.equal(fixture.statuses.get(`${SHARED_CONSUMER}:${context}`), "success");
     }
@@ -531,6 +573,162 @@ test("actual checker reads the canonical source and posts distinct shared covera
     const material_api = { request: async () => ({ type: "file" }), list: async () => [] };
     assert.equal(await checker.review_material(material_api, SHARED_CONSUMER, pull,
         adopting_controls(), [await shared_receipt()]), false);
+});
+
+test("a shared receipt clears the signing request while a disclosed import still needs review", async () => {
+    const fixture = shared_repository_api([await shared_receipt()]);
+    const pull = pr();
+    pull.body = "Material origin: imported-or-adapted\nProvenance records: THIRD_PARTY/synthetic.md\n";
+    const request = fixture.api.request;
+    const list = fixture.api.list;
+    let updated = null;
+    fixture.api.request = async (method, route, body) => {
+        if (route.endsWith(`/pulls/${pull.number}`)) { return pull; }
+        if (route.includes("/contents/THIRD_PARTY/")) { return { type: "file" }; }
+        if (method === "PATCH" && route.endsWith("/issues/comments/61005")) {
+            updated = body.body;
+            return {};
+        }
+        return request(method, route, body);
+    };
+    fixture.api.list = async route => route.endsWith(`/issues/${pull.number}/comments`) ? [{
+        id: 61005, user: { login: "github-actions[bot]", type: "Bot" },
+        body: "<!-- varinomics-contribution-check -->\nPlease sign the CLA."
+    }] : list(route);
+
+    assert.equal(await checker.check_repository(fixture.api, SHARED_CONSUMER, null, "https://example.invalid/run"), false);
+    assert.match(updated, /maintainer verify the provenance and licence obligations/);
+    assert.doesNotMatch(updated, /sign the CLA|issues\/new\?template=/);
+});
+
+test("scheduled refresh reuses new shared assent once and preserves outstanding material review", async () => {
+    const fixture = shared_repository_api();
+    const context = checker.shared_status_context(0);
+    const material_context = checker.status_contexts(0)[1];
+    const pull = pr();
+    pull.body = "Material origin: imported-or-adapted\nProvenance records: THIRD_PARTY/provenance.md\n";
+    const request = fixture.api.request;
+    fixture.api.request = async (method, route, body) => {
+        if (route === `/repos/${SHARED_CONSUMER}/pulls/${pull.number}`) { return pull; }
+        if (route.includes("/contents/THIRD_PARTY/provenance.md")) { return { type: "file" }; }
+        return request(method, route, body);
+    };
+    const run = refresh => checker.check_repository(fixture.api, SHARED_CONSUMER, null,
+        "https://example.invalid/run", refresh);
+    assert.equal(await run(false), false);
+    assert.equal(fixture.statuses.get(`${SHARED_CONSUMER}:${context}`), "failure");
+    const initial_status_count = fixture.history.length;
+    fixture.calls.length = 0;
+    assert.equal(await run(true), true);
+    assert.equal(fixture.history.length, initial_status_count);
+    assert.equal(fixture.calls.some(call => call.route.includes("/git/trees/")), false);
+
+    fixture.receipts.get(SHARED_REPOSITORY).push(await shared_receipt());
+    assert.equal(await run(true), true);
+    assert.equal(fixture.statuses.get(`${SHARED_CONSUMER}:${context}`), "success");
+    assert.equal(fixture.statuses.get(`${SHARED_CONSUMER}:${material_context}`), "failure");
+    assert.equal(fixture.history.length, initial_status_count + 2);
+    assert.equal(await run(true), true);
+    assert.equal(fixture.history.length, initial_status_count + 2);
+});
+
+test("scheduled refresh trusts Actions history and retries incomplete evidence without duplicate statuses", async () => {
+    const fixture = shared_repository_api([await shared_receipt()]);
+    const context = checker.shared_status_context(0);
+    fixture.history.push({ context, state: "success", creator: { id: AUTHOR_A } });
+    const graphql = fixture.api.graphql;
+    fixture.api.graphql = async () => { throw new Error("Synthetic GitHub metadata outage"); };
+    const run = () => checker.check_repository(fixture.api, SHARED_CONSUMER, null, "https://example.invalid/run", true);
+    assert.equal(await run(), false);
+    assert.equal(fixture.statuses.get(`${SHARED_CONSUMER}:${context}`), undefined);
+    assert.equal(await run(), false);
+    assert.equal(fixture.history.length, 1);
+
+    fixture.api.graphql = graphql;
+    assert.equal(await run(), true);
+    assert.equal(fixture.statuses.get(`${SHARED_CONSUMER}:${context}`), "success");
+});
+
+test("scheduled refresh retries unreadable material evidence without publishing partial results", async () => {
+    const fixture = shared_repository_api();
+    const pull = pr();
+    pull.body = "Material origin: imported-or-adapted\nProvenance records: THIRD_PARTY/provenance.md\n";
+    const request = fixture.api.request;
+    fixture.api.request = async (method, route, body) => {
+        if (route === `/repos/${SHARED_CONSUMER}/pulls/${pull.number}`) { return pull; }
+        if (route.includes("/contents/THIRD_PARTY/provenance.md")) { return { type: "file" }; }
+        if (route.includes("/collaborators/maintainer/permission")) { return { permission: "maintain" }; }
+        return request(method, route, body);
+    };
+    const list = fixture.api.list;
+    let reviews_available = true;
+    fixture.api.list = async route => {
+        if (!route.endsWith("/reviews")) { return list(route); }
+        if (!reviews_available) { throw new Error("Synthetic GitHub review metadata outage"); }
+        return [{ state: "APPROVED", commit_id: pull.head.sha, user: { id: CUSTODIAN, login: "maintainer" } }];
+    };
+    const coverage_context = checker.shared_status_context(0);
+    const material_context = checker.status_contexts(0)[1];
+    const run = refresh => checker.check_repository(fixture.api, SHARED_CONSUMER, null,
+        "https://example.invalid/run", refresh);
+    assert.equal(await run(false), false);
+    assert.equal(fixture.statuses.get(`${SHARED_CONSUMER}:${coverage_context}`), "failure");
+    assert.equal(fixture.statuses.get(`${SHARED_CONSUMER}:${material_context}`), "success");
+    const initial_status_count = fixture.history.length;
+    fixture.receipts.get(SHARED_REPOSITORY).push(await shared_receipt());
+    reviews_available = false;
+    assert.equal(await run(true), false);
+    assert.equal(fixture.history.length, initial_status_count);
+
+    reviews_available = true;
+    assert.equal(await run(true), true);
+    assert.equal(fixture.statuses.get(`${SHARED_CONSUMER}:${coverage_context}`), "success");
+    assert.equal(fixture.statuses.get(`${SHARED_CONSUMER}:${material_context}`), "success");
+    assert.equal(fixture.history.length, initial_status_count + 2);
+});
+
+test("scheduled refresh records contributor-fixable author declarations as checked failures", async () => {
+    const cases = [
+        { authors: "Additional authors: None\nAdditional authors: @author-b" },
+        { authors: "Additional authors: @author-b," },
+        { authors: "Additional authors: @missing-account" },
+        { trailer: "Co-authored-by: Incomplete author attribution" }
+    ];
+    const context = checker.shared_status_context(0);
+    for (const input of cases) {
+        const fixture = shared_repository_api([await shared_receipt()]);
+        const pull = pr();
+        if (input.authors) {
+            pull.body = pull.body.replace("Additional authors: None", input.authors);
+        }
+        const request = fixture.api.request;
+        fixture.api.request = async (method, route, body) => {
+            if (route === `/repos/${SHARED_CONSUMER}/pulls/${pull.number}`) { return pull; }
+            if (route === "/users/missing-account") {
+                const error = new Error("Synthetic unknown GitHub user");
+                error.status = 404;
+                throw error;
+            }
+            return request(method, route, body);
+        };
+        if (input.trailer) {
+            const graphql = fixture.api.graphql;
+            fixture.api.graphql = async () => {
+                const response = await graphql();
+                response.repository.pullRequest.commits.nodes[0].commit.message += `\n\n${input.trailer}`;
+                return response;
+            };
+        }
+        const run = () => checker.check_repository(fixture.api, SHARED_CONSUMER, null,
+            "https://example.invalid/run", true);
+        assert.equal(await run(), true);
+        assert.equal(fixture.statuses.get(`${SHARED_CONSUMER}:${context}`), "failure");
+        const initial_status_count = fixture.history.length;
+        fixture.calls.length = 0;
+        assert.equal(await run(), true);
+        assert.equal(fixture.history.length, initial_status_count);
+        assert.equal(fixture.calls.some(call => call.route.includes("/git/trees/")), false);
+    }
 });
 
 test("unadopted, transferred, substituted and unavailable shared sources fail closed", async () => {

@@ -1,0 +1,38 @@
+name: Accept the corporate CLA
+description: Accept once for contributions covered by your authority to bind the named entity.
+title: Corporate CLA v1.2 acceptance
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please read the [corporate CLA v1.2](https://github.com/Varinomics/vnm_terminal_surface/blob/master/docs/contributions/corporate-cla-v1.2.md)
+        and [privacy notice](https://github.com/Varinomics/vnm_terminal_surface/blob/master/docs/contributions/privacy.md).
+        Check the box and submit this form from your own GitHub account to sign.
+        Your acceptance and company details are public. Thank you for contributing.
+  - type: checkboxes
+    id: acceptance
+    attributes:
+      label: CLA acceptance
+      options:
+        - label: I accept the Varinomics Corporate CLA (Varinomics-CCLA-1.2) for myself and the entity named below, and I confirm my authority to bind that entity.
+          required: true
+  - type: input
+    id: entity
+    attributes:
+      label: Legal entity
+      description: Enter the exact legal name of the entity you represent.
+    validations:
+      required: true
+  - type: input
+    id: role
+    attributes:
+      label: Signing role
+      description: Enter your position or signing authority for the entity.
+    validations:
+      required: true
+  - type: input
+    id: authors
+    attributes:
+      label: Additional authors
+      description: List GitHub handles separated by commas if you control the necessary rights in their work.
+      placeholder: "@alice, @bob"

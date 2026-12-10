@@ -12,9 +12,9 @@ email is not required to accept the CLA.
 ## Data and purposes
 
 The online workflow records your authenticated GitHub numeric account ID and
-login, commit attribution, exact acceptance comment, source comment/event
-identity, repository and pull request, acceptance time, agreement identifier,
-version, digest and accepted text. Corporate acceptance records the Entity
+login, commit attribution, exact acceptance submission, source event and issue
+or comment identity, repository and any source pull request, acceptance time,
+agreement identifier, version, digest and accepted text. Corporate acceptance records the Entity
 you name, stated role or signing authority, and express representation that
 you may bind it. An online
 authorisation covering other contributors identifies their accounts and
@@ -24,8 +24,8 @@ authority-change and exception decisions.
 Routine acceptance does not ask for a residential address, identity document,
 uploaded signature or emailed form. Additional identity or authority evidence
 is collected privately only where an actual ambiguity, dispute, separate
-permission or legal matter needs it. Do not put unnecessary personal or
-confidential information in a public comment.
+permission or legal matter needs it. Keep unnecessary personal or
+confidential information out of public signing issues and comments.
 
 We use the records to administer contribution agreements, verify the stated
 capacity and establish the rights relied on for acceptance, distribution and
@@ -38,17 +38,16 @@ or product telemetry.
 
 ## Visibility and service providers
 
-Comments and retained acceptance receipts in public repositories are public,
-including the company name if you choose corporate acceptance. Private
-repository records follow that repository's access permissions; they are
-not automatically published elsewhere. Version 1.2 uses the explicitly public
-shared signing thread and receipt archive in `Varinomics/vnm_terminal_surface`;
-that acceptance remains public even if later Contributions go to private
+Signing issues, comments and retained acceptance receipts in public
+repositories are public, including the company name if you choose corporate
+acceptance. Private repository records follow that repository's access
+permissions. Version 1.2 signing submissions and receipts are public in
+`Varinomics/vnm_terminal_surface`, even if later Contributions go to private
 adopting Projects. Each adopting checker reads the shared receipt without
 publishing private contribution contents to that source. Existing private
 repository-specific receipts are not exported or broadened. Commit metadata and public
 origin/licence records keep their ordinary repository visibility. Recorded
-assent and agreement snapshots remain even if their original comment is
+assent and agreement snapshots remain even if their original issue or comment is
 edited or deleted.
 
 Private evidence supplied for a particular authority or rights issue is
@@ -56,7 +55,7 @@ limited to agreement administrators and persons who need it for that matter.
 Necessary evidence may be disclosed lawfully to advisers, a successor relying
 on the grants or competent authorities with appropriate safeguards.
 
-GitHub hosts the collaboration, comment events, Actions checks and retained
+GitHub hosts the collaboration, signing events, Actions checks and retained
 repository records under its
 [privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-privacy-statement/).
 No separate CLA-provider account is needed. GitHub services and lawful access

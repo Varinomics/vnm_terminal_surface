@@ -36,6 +36,7 @@ function valid_id(value)    { return Number.isSafeInteger(value) && value > 0; }
 function valid_hash(value)  { return typeof value === "string" && /^[a-f0-9]{64}$/.test(value); }
 function valid_head(value)  { return typeof value === "string" && /^[a-f0-9]{40}$/.test(value); }
 function record_id(value)   { return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{2,159}$/.test(value); }
+function receipt_id(value)  { return /^(?:comment|issue)-\d+$/.test(value); }
 
 function email_digest(email)
 {
@@ -157,12 +158,12 @@ function validate_registry(registry, repository_id, texts)
         }
     }
     for (const invalid of online.invalid_receipts) {
-        require_value(/^comment-\d+$/.test(invalid.receipt_id) &&
+        require_value(receipt_id(invalid.receipt_id) &&
             typeof invalid.reason === "string" && invalid.reason.trim().length > 0,
             "An invalid receipt correction must identify the disputed receipt and reason.");
     }
     for (const ending of online.authority_endings) {
-        require_value(/^comment-\d+$/.test(ending.receipt_id) &&
+        require_value(receipt_id(ending.receipt_id) &&
             (ending.github_id === null || valid_id(ending.github_id)) &&
             typeof ending.reason === "string" && ending.reason.trim().length > 0 &&
             !("valid_until" in ending) && !("effective_at" in ending),
@@ -211,38 +212,89 @@ function parse_command(body)
         catch {
             throw new Error("Use the copyable corporate CLA command with valid JSON company details.");
         }
-        require_value(fields && !Array.isArray(fields) && typeof fields.company === "string" &&
-            fields.company.trim().length > 0 && fields.company.length <= 300 &&
-            !/[\u0000-\u001f]/.test(fields.company), "Provide the exact company legal name.");
+        require_value(fields && !Array.isArray(fields), "Provide the exact company legal name.");
         require_value(Object.keys(fields).every(key => ["company", "role", "authors"].includes(key)),
             "Use only company, role and optional authors in the corporate command.");
-        require_value(fields.role === undefined || (typeof fields.role === "string" && fields.role.length <= 300),
-            "The company signing role must be text.");
-        require_value(fields.authors === undefined || (Array.isArray(fields.authors) &&
-            fields.authors.every(item => valid_id(item) ||
-                (typeof item === "string" && /^@?[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(item)))),
-            "Authorisations use GitHub handles, such as @alice.");
-        require_value(company[1] !== "authorize" || fields.authors?.length > 0,
+        const command = corporate_assent(fields, company[2], company[1] === "authorize" ? "authorization" : "corporate");
+        require_value(command.kind !== "authorization" || command.authors.length > 0,
             "An authorisation must identify at least one GitHub contributor.");
-        return { kind: company[1] === "authorize" ? "authorization" : "corporate",
-            agreement_id: `corporate-${company[2]}`, company: fields.company.trim(), role: fields.role || "",
-            authors: fields.authors || [] };
+        return command;
     }
     const review = /^\/cla review imports ([a-f0-9]{40})$/.exec(text);
     if (review) {
         return { kind: "import-review", head_sha: review[1], authors: [] };
     }
-    throw new Error(`Use /cla agree individual ${VERSION}, the corporate example, or the current import-review command.`);
+    throw new Error("Use /cla agree or the import-review command exactly as shown in the contribution instructions.");
 }
 
-async function resolve_authors(api, authors)
+function corporate_assent(fields, version, kind, require_input = require_value)
+{
+    require_input(typeof fields.company === "string" && fields.company.trim().length > 0 &&
+        fields.company.length <= 300 && !/[\u0000-\u001f]/.test(fields.company),
+        "Provide the exact company legal name.");
+    require_input(fields.role === undefined || (typeof fields.role === "string" && fields.role.length <= 300),
+        "Provide a company signing role of at most 300 characters.");
+    require_input(fields.authors === undefined || (Array.isArray(fields.authors) &&
+        fields.authors.every(item => valid_id(item) ||
+            (typeof item === "string" && /^@?[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(item)))),
+        "Authorisations use GitHub handles, such as @alice.");
+    return { kind, agreement_id: `corporate-${version}`, company: fields.company.trim(),
+        role: fields.role || "", authors: fields.authors || [] };
+}
+
+class Signing_form_error extends Error {}
+
+function require_form_input(condition, message)
+{
+    if (!condition) {
+        throw new Signing_form_error(message);
+    }
+}
+
+function parse_signing_form(body)
+{
+    const [acceptance, legal_entity, signing_role, additional_authors, extra] =
+        body.replace(/\r\n/g, "\n").trim().split(/\n\n(?=### )/);
+    const checked = /^### CLA acceptance\n\n- \[[xX]\] ([^\n]+)$/.exec(acceptance)?.[1];
+    if (checked === "I accept the Varinomics Individual CLA (Varinomics-ICLA-1.2) and make its grants and representations." &&
+        legal_entity === undefined)
+    {
+        return { kind: "individual", agreement_id: "individual-v1.2", authors: [] };
+    }
+
+    const corporate_acceptance = "I accept the Varinomics Corporate CLA (Varinomics-CCLA-1.2) for myself and " +
+        "the entity named below, and I confirm my authority to bind that entity.";
+    require_form_input(checked === corporate_acceptance && extra === undefined,
+        "The form must include the agreement checkbox selected.");
+    const company = /^### Legal entity\n\n([^\n]+)$/.exec(legal_entity)?.[1]?.trim();
+    const role    = /^### Signing role\n\n([^\n]+)$/.exec(signing_role)?.[1]?.trim();
+    const authors = additional_authors === undefined ? "_No response_" :
+        /^### Additional authors\n\n([^\n]+)$/.exec(additional_authors)?.[1]?.trim();
+    require_form_input(company && company !== "_No response_", "Enter the exact company legal name.");
+    require_form_input(role && role !== "_No response_" && !/[\u0000-\u001f]/.test(role), "Enter your signing role.");
+    require_form_input(authors !== undefined, "List additional contributors as comma-separated GitHub handles.");
+    return corporate_assent({
+        company,
+        role,
+        authors: authors === "_No response_" ? [] : authors.split(",").map(author => author.trim())
+    }, SHARED_VERSION, "corporate", require_form_input);
+}
+
+async function resolve_authors(api, authors, require_author = require_value)
 {
     const resolved = [];
     for (const author of authors) {
-        const user = await api.request("GET", valid_id(author)
-            ? `/user/${author}` : `/users/${author.replace(/^@/, "")}`);
+        let user;
+        try {
+            user = await api.request("GET", valid_id(author)
+                ? `/user/${author}` : `/users/${author.replace(/^@/, "")}`);
+        }
+        catch (error) {
+            require_author(error.status !== 404, "Use existing GitHub accounts for additional contributors.");
+            throw error;
+        }
         require_value(valid_id(user.id) && typeof user.login === "string", "A named GitHub contributor could not be resolved.");
-        require_value(user.type === "User", "Bot authors require a specific reviewed contribution exception.");
+        require_author(user.type === "User", "Bot authors require a specific reviewed contribution exception.");
         resolved.push({ input: author, github_id: user.id, login: user.login, account_type: user.type });
     }
     return resolved;
@@ -256,16 +308,23 @@ async function maintainer(api, repository, login)
 
 async function capture_receipt(api, repository, event, context, registry, texts)
 {
-    require_value(context.event_name === "issue_comment" && event.action === "created" &&
-        event.issue?.pull_request && event.repository?.id === registry.repository_id &&
-        valid_id(event.comment?.id) && valid_id(event.comment?.user?.id) &&
-        event.comment.user.id === event.sender?.id && event.comment.user.type === "User",
-        "Only an authenticated human's newly created PR comment can record CLA assent.");
-    const command = parse_command(event.comment.body);
+    const form = context.event_name === "issues";
+    const submission = form ? event.issue : event.comment;
+    const shared_source = registry.repository_id === SHARED_SCOPE.repository_id &&
+        registry.shared_signing?.role === "source" && event.repository?.owner?.id === SHARED_SCOPE.owner_id;
+    const creation_event = form
+        ? event.action === "opened" && !event.issue?.pull_request && repository === SHARED_SCOPE.repository && shared_source
+        : context.event_name === "issue_comment" && event.action === "created" && event.issue?.pull_request;
+    require_value(creation_event && event.repository?.id === registry.repository_id &&
+        valid_id(submission?.id) && valid_id(submission?.user?.id) &&
+        submission.user.id === event.sender?.id && submission.user.type === "User" &&
+        typeof submission.body === "string",
+        form ? "Only an authenticated contributor's newly opened form in the canonical repository can record form assent."
+            : "Only an authenticated human's newly created PR comment can record CLA assent.");
+    const command = form ? parse_signing_form(submission.body) : parse_command(submission.body);
     if (command.agreement_id?.endsWith(SHARED_VERSION)) {
-        require_value(registry.repository_id === SHARED_SCOPE.repository_id &&
-            registry.shared_signing?.role === "source" && event.repository.owner?.id === SHARED_SCOPE.owner_id,
-            "Accept the cross-project agreement in the shared signing pull request linked by the CLA bot.");
+        require_value(shared_source,
+            "Accept the cross-project agreement through the signing link in the contribution check.");
     }
     if (command.kind === "import-review") {
         require_value(await maintainer(api, repository, event.comment.user.login),
@@ -273,16 +332,18 @@ async function capture_receipt(api, repository, event, context, registry, texts)
         const pr = await api.request("GET", `/repos/${repository}/pulls/${event.issue.number}`);
         require_value(pr.head.sha === command.head_sha, "Review the current PR head before approving imported material.");
     }
+    const source = form
+        ? { schema_version: 2, id: `issue-${submission.id}`, issue_id: submission.id, issue_number: submission.number,
+            issue_node_id: submission.node_id, issue_url: submission.html_url }
+        : { schema_version: 1, id: `comment-${submission.id}`, comment_id: submission.id, pull_request: event.issue.number,
+            comment_node_id: submission.node_id, comment_url: submission.html_url };
     const receipt = {
-        schema_version: 1, id: `comment-${event.comment.id}`, repository_id: registry.repository_id,
-        kind: command.kind, pull_request: event.issue.number,
-        github_id: event.comment.user.id, login: event.comment.user.login,
-        created_at: event.comment.created_at, comment_id: event.comment.id,
-        comment_node_id: event.comment.node_id, comment_url: event.comment.html_url,
-        assent_text: event.comment.body,
+        ...source, repository_id: registry.repository_id, kind: command.kind,
+        github_id: submission.user.id, login: submission.user.login,
+        created_at: submission.created_at, assent_text: submission.body,
         event: { name: context.event_name, action: event.action, actor_id: event.sender.id,
             run_id: context.run_id, run_attempt: context.run_attempt, workflow_ref: context.workflow_ref },
-        authorized_authors: await resolve_authors(api, command.authors)
+        authorized_authors: await resolve_authors(api, command.authors, form ? require_form_input : require_value)
     };
     if (command.agreement_id) {
         const agreement = registry.agreements.find(item => item.id === command.agreement_id);
@@ -309,18 +370,26 @@ async function capture_receipt(api, repository, event, context, registry, texts)
 
 function validate_receipt(receipt, registry, texts)
 {
-    require_value(receipt.schema_version === 1 && receipt.repository_id === registry.repository_id &&
-        valid_id(receipt.comment_id) && receipt.id === `comment-${receipt.comment_id}` &&
-        valid_id(receipt.github_id) && valid_id(receipt.pull_request) &&
+    const form = receipt.schema_version === 2;
+    const valid_source = form
+        ? valid_id(receipt.issue_id) && receipt.id === `issue-${receipt.issue_id}` &&
+            valid_id(receipt.issue_number) && typeof receipt.issue_node_id === "string" &&
+            receipt.issue_node_id.length > 0 &&
+            receipt.issue_url === `https://github.com/${SHARED_SCOPE.repository}/issues/${receipt.issue_number}` &&
+            receipt.event?.name === "issues" && receipt.event.action === "opened"
+        : receipt.schema_version === 1 && valid_id(receipt.comment_id) && receipt.id === `comment-${receipt.comment_id}` &&
+            valid_id(receipt.pull_request) && typeof receipt.comment_node_id === "string" &&
+            receipt.comment_node_id.length > 0 && typeof receipt.comment_url === "string" &&
+            receipt.comment_url.startsWith("https://github.com/") &&
+            receipt.event?.name === "issue_comment" && receipt.event.action === "created";
+    require_value(valid_source && receipt.repository_id === registry.repository_id && valid_id(receipt.github_id) &&
         typeof receipt.login === "string" && /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(receipt.login) &&
-        typeof receipt.comment_node_id === "string" && receipt.comment_node_id.length > 0 &&
-        typeof receipt.comment_url === "string" && receipt.comment_url.startsWith("https://github.com/") &&
-        receipt.event?.name === "issue_comment" && receipt.event.action === "created" &&
+        typeof receipt.assent_text === "string" &&
         receipt.event.actor_id === receipt.github_id && /^\d+$/.test(receipt.event.run_id) &&
         /^\d+$/.test(receipt.event.run_attempt) && typeof receipt.event.workflow_ref === "string",
         "A signing receipt lacks its authenticated creation event and stable contributor identity.");
     timestamp(receipt.created_at, `${receipt.id}.created_at`);
-    const command = parse_command(receipt.assent_text);
+    const command = form ? parse_signing_form(receipt.assent_text) : parse_command(receipt.assent_text);
     if (command.agreement_id?.endsWith(SHARED_VERSION)) {
         require_value(registry.repository_id === SHARED_SCOPE.repository_id &&
             registry.shared_signing?.role === "source" && receipt.scope?.id === SHARED_SCOPE.id &&
@@ -403,25 +472,65 @@ function evaluate_coverage(pr, actors, registry, receipts, shared = null)
     return { coverage_ok: unique.length === 0, missing: unique };
 }
 
+function visible_disclosure_text(body)
+{
+    let fence = null;
+    let in_comment = false;
+    return body.split(/\r?\n/).map(line => {
+        const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+        if (fence) {
+            if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) {
+                fence = null;
+            }
+            return "";
+        }
+        if (!in_comment && marker && (marker[1][0] === "~" || !marker[2].includes("`"))) {
+            fence = marker[1];
+            return "";
+        }
+        if (in_comment || /^ {0,3}<!--/.test(line)) {
+            in_comment = !line.includes("-->");
+            return "";
+        }
+        return line;
+    }).join("\n");
+}
+
 function material_disclosure(body)
 {
-    const origins = [...body.matchAll(/^Material origin:[ \t]*(original|imported-or-adapted)[ \t]*$/gmi)];
-    if (origins.length !== 1) {
+    const visible = visible_disclosure_text(body);
+    const text_origins = [...visible.matchAll(/^Material origin:[ \t]*(original|imported-or-adapted)[ \t]*$/gmi)];
+    const sections = visible.split(/^## Material origin[ \t]*$/gmi);
+    const disclosure_section = sections.length === 2 ? sections[1].split(/^#{1,6}[ \t]+/m, 1)[0] : "";
+    const options = [...disclosure_section.matchAll(
+        /^- \[([ x])\][ \t]+(Original changes only|Includes imported or adapted material)[ \t]*$/gmi)];
+    const checked = options.filter(option => option[1].toLowerCase() === "x");
+    const choices = new Set(options.map(option => option[2].toLowerCase()));
+    let origin;
+    if (options.length === 2 && choices.size === 2 && checked.length === 1 && text_origins.length === 0) {
+        origin = checked[0][2].toLowerCase() === "original changes only" ? "original" : "imported-or-adapted";
+    }
+    else
+    if (sections.length <= 2 && options.length === 0 && text_origins.length === 1) {
+        origin = text_origins[0][1].toLowerCase();
+    }
+    else {
         return { origin: null, paths: [] };
     }
-    const origin = origins[0][1].toLowerCase();
-    const lines = [...body.matchAll(/^Provenance records:[ \t]*(.+)[ \t]*$/gmi)];
+    const lines = [...visible.matchAll(/^Provenance records:[ \t]*(.+)[ \t]*$/gmi)];
     const paths = lines.length === 1 && !/^none$/i.test(lines[0][1].trim())
         ? lines[0][1].split(",").map(item => item.trim().replace(/^`|`$/g, "")) : [];
-    require_value(paths.every(item => item.length > 0 && !item.startsWith("/") &&
-        !item.split("/").includes("..") && !/[\u0000-\u001f\\]/.test(item)),
-        "Provenance records must identify tracked relative file paths.");
-    return { origin, paths };
+    const invalid_paths = !paths.every(item => item.length > 0 && !item.startsWith("/") &&
+        !item.split("/").includes("..") && !/[\u0000-\u001f\\]/.test(item));
+    return { origin, paths, invalid_paths };
 }
 
 async function review_material(api, repository, pr, registry, receipts)
 {
     const disclosure = material_disclosure(pr.body || "");
+    if (disclosure.invalid_paths) {
+        return false;
+    }
     if (disclosure.origin === "original") {
         return true;
     }
@@ -430,8 +539,18 @@ async function review_material(api, repository, pr, registry, receipts)
     }
     for (const file of disclosure.paths) {
         const encoded = file.split("/").map(encodeURIComponent).join("/");
-        const record = await api.request("GET", `/repos/${repository}/contents/${encoded}?ref=${pr.head.sha}`);
-        require_value(record.type === "file", "An imported-material origin/licence record is not a tracked file.");
+        try {
+            const record = await api.request("GET", `/repos/${repository}/contents/${encoded}?ref=${pr.head.sha}`);
+            if (record.type !== "file") {
+                return false;
+            }
+        }
+        catch (error) {
+            if (error.status === 404) {
+                return false;
+            }
+            throw error;
+        }
     }
     const explicit = active_receipts(receipts, registry).filter(receipt =>
         receipt.kind === "import-review" && receipt.pull_request === pr.number && receipt.head_sha === pr.head.sha);
@@ -459,41 +578,49 @@ async function review_material(api, repository, pr, registry, receipts)
 
 function signing_prompt(pr, outcome, material_ok, shared = null)
 {
-    const root = "https://github.com/Varinomics/vnm_terminal_surface/blob/master/docs/contributions/";
-    const who = outcome.missing.map(item => item.login ? `@${item.login}` : "an unlinked author").join(", ") ||
-        "one or more declared authors";
+    const repository = `https://github.com/${SHARED_SCOPE.repository}`;
+    const docs = `${repository}/blob/master/docs/contributions/`;
+    const forms = `${repository}/issues/new?template=`;
+    const uncovered = outcome.missing.filter(item => item.github_id);
     let body = "<!-- varinomics-contribution-check -->\n";
     if (outcome.problem) {
-        body += "A declared author or provenance record could not be verified. Correct the PR declaration and check the workflow details.\n\n";
+        body += "Please check the workflow details and correct any author or provenance information it could not verify.\n\n";
     }
-    if (!outcome.coverage_ok) {
-        const version = shared ? SHARED_VERSION : VERSION;
-        const place = shared
-            ? `[shared signing pull request](https://github.com/${SHARED_SCOPE.repository}/pull/` +
-                `${shared.registry.shared_signing.signing_pull_request}) for all adopting Projects`
-            : "this repository";
-        body += `CLA ${version} is needed for ${who}. Read the agreement and sign once in ${place} by posting:\n\n` +
-            `\`\`\`text\n/cla agree individual ${version}\n\`\`\`\n\n` +
-            `Read the [individual agreement](${root}individual-cla-${version}.md) and ` +
-            `[signing privacy notice](${root}privacy.md) first.\n\n` +
-            "If you have authority to bind a company owning the work, use:\n\n" +
-            `\`\`\`text\n/cla agree corporate ${version} {"company":"Exact legal entity","role":"Signing authority"}\n\`\`\`\n\n` +
-            `Read the [corporate agreement](${root}corporate-cla-${version}.md). ` +
-            'Add optional `"authors":["@alice","@bob"]` to authorise other company contributors. ' +
-            "Each actual signer or authorised contributor must be covered; one person cannot sign another person's rights.\n\n";
-        if (outcome.missing.some(item => !item.github_id)) {
-            body += "An unlinked author must associate the commit email with their GitHub account or have its identity verified.\n\n";
+    if (uncovered.length > 0) {
+        const who = uncovered.map(item => item.login ? `@${item.login}` : "a declared author").join(", ");
+        body += `CLA coverage is needed for ${who}. `;
+        if (shared) {
+            body += `Please review and accept the [individual CLA](${forms}cla-individual-${SHARED_VERSION}.yml) ` +
+                `or [company CLA](${forms}cla-corporate-${SHARED_VERSION}.yml) once. ` +
+                "Future pull requests in adopting repositories reuse your acceptance in the same capacity.\n\n";
+        }
+        else {
+            body += `Please read the [individual CLA](${docs}individual-cla-${VERSION}.md) or ` +
+                `[company CLA](${docs}corporate-cla-${VERSION}.md) and the [privacy notice](${docs}privacy.md). ` +
+                `Accept once in this repository with \`/cla agree individual ${VERSION}\` or ` +
+                `\`/cla agree corporate ${VERSION} {"company":"Exact legal entity","role":"Signing authority"}\`.\n\n`;
         }
     }
+    if (outcome.missing.some(item => !item.github_id)) {
+        body += "Please link any unrecognised commit email to the author's GitHub account or have the identity verified.\n\n";
+    }
     if (!material_ok) {
-        body += "Declare `Material origin: original` or `Material origin: imported-or-adapted` in the PR description. " +
-            "For imports, list `Provenance records: relative/path` with origins, actual licences, notices and obligations. " +
-            "A maintainer must review the current head's imported material and approve it, or post:\n\n" +
-            `\`\`\`text\n/cla review imports ${pr.head.sha}\n\`\`\`\n\n` +
-            "That review command confirms the actual licences and obligations were checked; a CLA signature alone does not approve an import.\n";
+        const disclosure = material_disclosure(pr.body || "");
+        if (!disclosure.origin) {
+            body += "Please select one **Material origin** checkbox in the pull request description. " +
+                "If it uses a `Material origin:` line, enter `original` or `imported-or-adapted`.\n";
+        }
+        else
+        if (disclosure.paths.length === 0 || disclosure.invalid_paths) {
+            body += "Please list the tracked, repository-relative provenance files under `Provenance records:`.\n";
+        }
+        else {
+            body += "Please have a maintainer verify the provenance and licence obligations, then approve this revision in GitHub. " +
+                `[Import review instructions](${docs}administration.md#authorship-and-third-party-review)\n`;
+        }
     }
     if (outcome.coverage_ok && material_ok) {
-        body += "All declared authors are covered. The material-origin check has passed.\n";
+        body += "All declared authors are covered. The material disclosure and any required import review are complete.\n";
     }
     return body;
 }
@@ -550,6 +677,7 @@ function require_retained_records(previous, proposed)
 
 module.exports = {
     VERSION, SHARED_VERSION, SHARED_SCOPE, AGREEMENT_PATHS,
+    Signing_form_error,
     require_value, sha256, text_digest, email_digest, valid_id, valid_hash,
     timestamp, status_contexts, validate_registry, empty_registry, upgrade_empty_registry,
     parse_command, capture_receipt, validate_receipt, evaluate_coverage, review_material,

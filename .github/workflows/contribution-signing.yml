@@ -1,0 +1,55 @@
+name: Contributor agreement signing
+
+on:
+  issues:
+    types: [opened]
+
+permissions: {}
+
+jobs:
+  retain-form:
+    name: Retain authenticated CLA form
+    if: startsWith(github.event.issue.body, '### CLA acceptance')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - name: Read trusted CLA collector
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools/contribution_coverage.js
+            tools/contribution_assent.js
+            docs/contributions
+          sparse-checkout-cone-mode: false
+      - name: Retain the original acceptance
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node tools/contribution_coverage.js ingest
+
+  close-signing-form:
+    name: Mark signing form complete
+    needs: retain-form
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Close the recorded signing issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: >-
+          gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER"
+          --method PATCH --raw-field state=closed --raw-field state_reason=completed --silent
+
+  contribution-coverage:
+    needs: retain-form
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+    uses: Varinomics/vnm_terminal_surface/.github/workflows/check-contributions.yml@master

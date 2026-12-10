@@ -8,9 +8,8 @@ of its header, a squash commit or attribution to the submitter.
 
 ## Contributor disclosure
 
-Use the pull-request template's material disclosure. State whether the work
-is original or contains imported or adapted material. For each import,
-identify:
+Select **Original changes only** or **Includes imported or adapted material**
+in the pull-request description. For each import, identify:
 
 - the upstream source URL, project and exact release/revision or original
   publication, with the affected source and destination paths;

@@ -1,7 +1,7 @@
 # Contribution agreement administration
 
 This procedure administers the [contribution policy](contribution-policy.md).
-Ordinary contributors accept online in the linked signing thread. Maintainers do
+Ordinary contributors use the linked GitHub signing form. Maintainers do
 not manually register each signer or publish a separate material-review
 record for every change.
 
@@ -9,10 +9,10 @@ record for every change.
 
 The trusted CLA workflow asks uncovered contributors to read the applicable
 [individual](individual-cla-v1.2.md) or
-[corporate](corporate-cla-v1.2.md) agreement and reply with the displayed
-acceptance command. It processes the authenticated comment-creation event,
-not an arbitrary quoted statement or text supplied by another account.
-Version 1.2 acceptance is recorded on the canonical source repository's
+[corporate](corporate-cla-v1.2.md) agreement and submit the signing form.
+It checks the exact acceptance in the authenticated issue-creation event
+and closes the signing issue after saving its receipt. Version 1.2 acceptance
+is recorded on the canonical source repository's
 protected `contribution-records` branch and reused across adopting Projects
 under the same agreement version and contributing capacity. Version 1.1
 receipts remain repository-specific and are retained unchanged.
@@ -20,19 +20,19 @@ receipts remain repository-specific and are retained unchanged.
 Keep the exact agreement bytes and SHA-256 digest with each acceptance.
 Agreement text is canonical UTF-8 with LF line endings. Preserve the
 authenticated numeric actor ID and login, exact assent, acceptance time,
-source comment/event identity, repository and pull-request scope, agreement
+source event and issue or comment identity, repository scope, agreement
 identifier/version and digest, and applicable corporate name and authority
 statement. Corporate authorisations also identify the covered accounts and
 work. The retained receipt and agreement snapshot survive later edits or
-deletion of the source comment; editable comments and temporary Actions logs
-alone are not the archive.
+deletion of the source issue or comment.
 
-The immutable receipt paths are `assents/v1.1/COMMENT_ID.json` for existing
-repository-specific signing and import review, and
-`assents/v1.2/COMMENT_ID.json` for new cross-project signing. Each agreement
-receipt retains the accepted text and workflow run/event reference. New shared
-receipts also retain the explicit scope and numeric source/organisation
-identities. Published 1.0 and 1.1 agreements and receipts are not rewritten.
+Form receipts are retained at `form-assents/v1.2/ISSUE_ID.json`, keyed by the
+numeric issue ID. Comment receipts remain at `assents/v1.1/COMMENT_ID.json`
+for repository-specific acceptance and import review and
+`assents/v1.2/COMMENT_ID.json` for cross-project acceptance and authorisation.
+Each agreement receipt retains the accepted text and workflow run/event
+reference. Shared receipts also retain the explicit scope and numeric
+source and organisation identities.
 
 The record branch uses the repository's existing write permissions:
 authorised repository writers and trusted automation using the repository's
@@ -97,11 +97,9 @@ the exact repository IDs and contribution rulesets being adopted:
 }
 ```
 
-The signing pull-request number above illustrates the field; select the actual
-published policy/signing thread. This field is a discovery link, not an
-authority boundary: an authenticated v1.2 acceptance in any source-repository
-pull request has the same scope. Changing the link does not invalidate earlier
-receipts. Create a separate shared-only required-status
+Retain the published source signing pull-request number in these controls.
+It identifies the comment route described in the published agreements.
+Create a separate shared-only required-status
 ruleset for each adopter and replace `shared_ruleset_id: null` with its actual
 ID before publishing. It must differ from the local contribution ruleset ID.
 Give it the same default-branch coverage and existing owner direct-maintenance
@@ -152,10 +150,15 @@ node tools/contribution_coverage.js resume-shared-adoption --repository Varinomi
 
 This verifies the required shared generation before completing local adoption;
 it neither changes assent nor rewinds a required check. After publication,
-run each affected repository's existing Contribution coverage workflow for
-pending pull requests. A new source assent is also visible on each adopter's
-next ordinary PR event or explicit coverage rerun. Cross-repository writes,
-scheduled polling and repeated contributor signatures are unnecessary.
+run each affected repository's Contribution coverage workflow for pending
+pull requests. Each adopting repository checks new acceptance records on
+ordinary PR events and periodically rechecks open PRs with missing shared
+coverage. Both use the adopter's own repository-scoped token.
+
+When adding an adopter, copy the scheduled refresh setting from
+[Terminal's Contribution coverage workflow](https://github.com/Varinomics/vnm_terminal/blob/master/.github/workflows/contribution-coverage.yml).
+Where the repository limits Actions events, allow `schedule` for that
+workflow.
 
 ### Owner contributions
 
@@ -188,15 +191,13 @@ acceptance or a sufficient separate grant. A new employer or rights holder
 requires new appropriate acceptance; company affiliation alone does not
 extend an existing grant to another Entity.
 
-The shared commands are `/cla agree individual v1.2` and
-`/cla agree corporate v1.2 {"company":"Exact legal entity","role":"Position or signing authority"}`.
-Corporate acceptance may include `"authors":["@alice","@bob"]` for other
-authors whose rights are controlled by the representative. A representative
-with a matching corporate acceptance can later use
+The corporate signing form accepts the GitHub handles of other authors whose
+rights the representative controls. A representative with a matching
+corporate acceptance can later use
 `/cla authorize v1.2 {"company":"Exact legal entity","authors":["@alice"]}`.
-Only authenticated newly created comments are processed as assent; each
-named handle is resolved to its numeric GitHub identity in the retained
-record. The accepting representative must actually control the stated rights.
+The workflow processes authenticated creation events and resolves each named
+handle to its numeric GitHub identity in the retained record. The accepting
+representative must actually control the stated rights.
 
 Ordinary review should resolve a concrete ambiguity or contradiction in the
 rights statements. Ask for additional authority evidence when there is an
@@ -224,14 +225,15 @@ can pass before the import has been reviewed; the maintainer must complete
 the actual licence review before merging it. There is no separate per-PR
 CLI material-review ledger for ordinary original work.
 
-For an imported change, use `Material origin: imported-or-adapted` in the
-pull-request body and identify maintained repository-relative paths in
+For an imported change, select **Includes imported or adapted material** in the
+pull-request description and identify maintained repository-relative paths in
 `Provenance records:`. A current-head maintainer GitHub approval records the
 normal review decision. A maintainer may instead explicitly attest the
 completed import review with `/cla review imports HEAD_SHA`, including when
 the maintainer is the pull-request author. In either case the maintainer
-must actually inspect the licence and obligations; the syntax does not
-perform that review. Ordinary original work uses `Material origin: original`.
+must inspect the licence and obligations. Ordinary original work uses
+**Original changes only**. Existing descriptions can keep an unambiguous
+`Material origin: original` or `Material origin: imported-or-adapted` line.
 
 ## Changes, corrections and exceptions
 
@@ -254,7 +256,8 @@ per-head submission histories from commit timestamps.
 For that ending, append an entry to `online_signing.authority_endings` with
 `id`, `receipt_id`, `github_id`, `reason`, `evidence_id`, `evidence_sha256`,
 `verified_by` and `verified_at`. The `receipt_id` identifies the corporate
-acceptance or later company-authorisation receipt, such as `comment-123`.
+acceptance or later company-authorisation receipt by its `issue-<id>` or
+`comment-<id>` identifier.
 Use `github_id: null` to end all automatic reliance on that receipt, or a
 numeric account ID to end only that author's reliance. Retain the archived
 notice or other necessary evidence referenced by the entry. Do not invalidate

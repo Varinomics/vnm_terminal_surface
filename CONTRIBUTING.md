@@ -1,11 +1,11 @@
 # Contributing
 
-Open your pull request normally. The CLA bot reuses any applicable acceptance
-and links the shared signing thread when wider coverage is needed. Read the
+Open your pull request normally. The CLA bot reuses applicable acceptance
+and links a GitHub signing form only when coverage is missing. Read the
 agreement and accept it once from your own GitHub account. Version 1.2 covers
 all adopting Varinomics Projects in the same contributing capacity, including
-future adopters. No emailed form, upload or repeated per-repository signature
-is needed. Existing version 1.1 receipts keep their original repository scope.
+future adopters. Existing version 1.1 receipts keep their original repository
+scope.
 
 Choose the [individual CLA v1.2](docs/contributions/individual-cla-v1.2.md) for
 rights you control, or the
@@ -21,8 +21,8 @@ including proprietary terms and downstream sublicensing. The repository's
 [contribution policy](docs/contributions/contribution-policy.md) and
 [privacy notice](docs/contributions/privacy.md).
 
-Identify all authors and disclose imported or adapted material in the
-pull-request template. A CLA does not approve an import: maintainers inspect
-the actual licence and keep origins and obligations in [THIRD_PARTY/](THIRD_PARTY/)
-and [third-party notices](THIRD_PARTY_NOTICES.md), using the
+Identify all authors and select one material-origin checkbox in the pull-request
+description. Maintainers inspect the actual licence of imported material and
+keep origins and obligations in [THIRD_PARTY/](THIRD_PARTY/) and
+[third-party notices](THIRD_PARTY_NOTICES.md), using the
 [import procedure](docs/contributions/third-party-materials.md).
