@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generation": 1,
+  "generation": 2,
   "repository_id": 1245772346,
   "custodians": [
     20025756
@@ -25,6 +25,16 @@
       "id": "corporate-v1.1",
       "path": "docs/contributions/corporate-cla-v1.1.md",
       "sha256": "582711d7d554f6adaad9e97f859979e5354effdc137ebc4a3b190be84b4f2699"
+    },
+    {
+      "id": "individual-v1.2",
+      "path": "docs/contributions/individual-cla-v1.2.md",
+      "sha256": "089e4a883b7d97f137bbdcac2f01b1c647f09018e21249ecf6257ab35f52498a"
+    },
+    {
+      "id": "corporate-v1.2",
+      "path": "docs/contributions/corporate-cla-v1.2.md",
+      "sha256": "c5ab80eb42d335a6556a92105771eebabcda4992740a96db4730c6f4fc4cb827"
     }
   ],
   "online_signing": {
@@ -33,5 +43,25 @@
     "exceptions": [],
     "invalid_receipts": [],
     "authority_endings": []
+  },
+  "shared_signing": {
+    "schema_version": 1,
+    "scope_id": "varinomics-projects-v1.2",
+    "role": "source",
+    "signing_pull_request": 69,
+    "adopters": [
+      {
+        "repository": "Varinomics/vnm_terminal",
+        "repository_id": 1245712579,
+        "ruleset_id": 26672865,
+        "shared_ruleset_id": 29175929
+      },
+      {
+        "repository": "Varinomics/vnm_process_custody",
+        "repository_id": 1432890346,
+        "ruleset_id": 26672868,
+        "shared_ruleset_id": 29176040
+      }
+    ]
   }
 }
