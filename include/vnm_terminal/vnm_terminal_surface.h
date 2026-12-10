@@ -834,6 +834,11 @@ public:
         std::shared_ptr<vnm_terminal::Windows_terminal_lifecycle> windows_lifecycle = {});
     /**
      * Attaches a caller-owned transport backend to the normal terminal session.
+     * This method requires a source-checkout integration. Implement the backend
+     * using vnm_terminal/internal/backend_contract.h from the same checkout.
+     * That contract and its internal metrics dependency are not installed; the
+     * package alone does not provide a backend implementation contract.
+     *
      * The backend represents an already-authorized remote terminal and owns its
      * connection and close policy. Its start callback receives the display grid
      * and output-delivery limits, with no inherited local environment or real
