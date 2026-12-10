@@ -8,7 +8,8 @@ const { AGREEMENT_PATHS, require_value, sha256, text_digest, email_digest, valid
     status_contexts, validate_registry, empty_registry, require_retained_records } = assent;
 const RECORDS_BRANCH = "contribution-records";
 const RECORDS_PATH   = "coverage.json";
-const RECEIPT_ROOTS = ["assents/v1.1", "assents/v1.2", "form-assents/v1.2"];
+const OWNER_IMPORT_RECORDS = "owner-import-reviews/v1";
+const RECEIPT_ROOTS = ["assents/v1.1", "assents/v1.2", "form-assents/v1.2", OWNER_IMPORT_RECORDS];
 const SOURCE_ROOT   = path.resolve(__dirname, "..");
 class GitHub_api
 {
@@ -268,7 +269,7 @@ async function read_receipts(api, repository, snapshot, texts)
     const receipts = [];
     for (const entry of tree.tree) {
         if (RECEIPT_ROOTS.some(root => entry.path.startsWith(`${root}/`)) && entry.type === "blob") {
-            require_value(/^(?:assents\/v1\.[12]|form-assents\/v1\.2)\/\d+\.json$/.test(entry.path),
+            require_value(/^(?:assents\/v1\.[12]|form-assents\/v1\.2|owner-import-reviews\/v1)\/\d+\.json$/.test(entry.path),
                 "The signing evidence contains an unexpected receipt path.");
             const file = await api.request("GET", `/repos/${repository}/git/blobs/${entry.sha}`);
             const receipt = assent.validate_receipt(decode_file(file), snapshot.registry, texts);
@@ -308,6 +309,9 @@ async function shared_snapshot(api, repository, repo, snapshot, texts)
 
 function receipt_path(receipt)
 {
+    if (receipt.kind === "owner-import-review") {
+        return `${OWNER_IMPORT_RECORDS}/${receipt.event.run_id}.json`;
+    }
     if (receipt.schema_version === 2) {
         return `form-assents/${assent.SHARED_VERSION}/${receipt.issue_id}.json`;
     }
@@ -322,6 +326,12 @@ async function append_receipt(api, repository, receipt)
         try {
             const existing = await api.request("GET", `${route}?ref=${RECORDS_BRANCH}`);
             const retained = decode_file(existing);
+            if (receipt.kind === "owner-import-review") {
+                const replay = { ...retained, event: { ...retained.event, run_attempt: receipt.event.run_attempt } };
+                require_value(assent.canonical_json(replay) === assent.canonical_json(receipt),
+                    "A retained owner import decision cannot be rewritten.");
+                return false;
+            }
             require_value(retained.id === receipt.id && retained.repository_id === receipt.repository_id &&
                 retained.issue_number === receipt.issue_number && retained.issue_node_id === receipt.issue_node_id &&
                 retained.issue_url === receipt.issue_url &&
@@ -339,7 +349,8 @@ async function append_receipt(api, repository, receipt)
         try {
             await api.request("PUT", route, {
                 branch: RECORDS_BRANCH,
-                message: `Retain authenticated contribution assent ${receipt.id}`,
+                message: receipt.kind === "owner-import-review"
+                    ? `Retain owner import authorization ${receipt.id}` : `Retain authenticated contribution assent ${receipt.id}`,
                 content: Buffer.from(JSON.stringify(receipt, null, 2) + "\n").toString("base64")
             });
             return true;
@@ -361,6 +372,43 @@ async function retain_assent(api, repository, event, context)
     const receipt = await assent.capture_receipt(api, repository, event, context, snapshot.registry, texts);
     await append_receipt(api, repository, receipt);
     process.stdout.write(`Retained authenticated ${receipt.kind} creation receipt.\n`);
+}
+
+async function ingest_owner_import(api, repository, event, context)
+{
+    const repo = await api.request("GET", `/repos/${repository}`);
+    const snapshot = await registry_snapshot(api, repository);
+    const texts = agreement_texts();
+    const registry = validate_registry(snapshot.registry, repo.id, texts);
+    require_value(await shared_snapshot(api, repository, repo, snapshot, texts),
+        "The repository has not adopted shared Varinomics contribution controls.");
+    let receipt;
+    try {
+        receipt = await assent.capture_owner_import_review(api, repository, event, context, registry, repo);
+    }
+    catch (error) {
+        if (error instanceof assent.Owner_import_input_error) {
+            await clear_owner_import_label(api, repository, event.pull_request.number);
+        }
+        throw error;
+    }
+    await append_receipt(api, repository, receipt);
+    process.stdout.write("Retained authenticated owner import authorization.\n");
+    await clear_owner_import_label(api, repository, receipt.pull_request);
+}
+
+async function clear_owner_import_label(api, repository, number)
+{
+    // The label is a momentary action. Its retained receipt is the authorization.
+    const label = encodeURIComponent(assent.OWNER_IMPORT_LABEL);
+    try {
+        await api.request("DELETE", `/repos/${repository}/issues/${number}/labels/${label}`);
+    }
+    catch (error) {
+        if (error.status !== 404) {
+            throw error;
+        }
+    }
 }
 
 async function ingest_form(api, repository, event, context)
@@ -571,8 +619,17 @@ async function check_repository(api, repository, requested_number, target_url, r
                     result.status === "fulfilled" || result.reason instanceof Author_declaration_error);
                 if (!refresh_shared || evidence_verified) {
                     const action_required = !coverage.coverage_ok || !material_ok;
+                    let owner_import = false;
+                    if (!material_ok) {
+                        try {
+                            owner_import = await assent.offer_owner_import(api, repository, pull, registry, repo);
+                        }
+                        catch (error) {
+                            process.stderr.write(`PR #${pull.number}: Could not offer owner import authorization: ${error.message}\n`);
+                        }
+                    }
                     await update_prompt(api, repository, pull,
-                        assent.signing_prompt(pull, coverage, material_ok, shared), action_required);
+                        assent.signing_prompt(pull, coverage, material_ok, shared, owner_import), action_required);
                 }
             }
             catch (error) {
@@ -811,7 +868,12 @@ async function main(args)
     }
     if (command === "ingest") {
         const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
-        const ingest = process.env.GITHUB_EVENT_NAME === "issues" ? ingest_form : ingest_comment;
+        const ingest = {
+            issues: ingest_form,
+            issue_comment: ingest_comment,
+            pull_request_target: ingest_owner_import
+        }[process.env.GITHUB_EVENT_NAME];
+        require_value(ingest, "Ingest expects an authenticated contribution event.");
         await ingest(api, repository, event, { event_name: process.env.GITHUB_EVENT_NAME,
             run_id: process.env.GITHUB_RUN_ID, run_attempt: process.env.GITHUB_RUN_ATTEMPT,
             workflow_ref: process.env.GITHUB_WORKFLOW_REF });
@@ -832,7 +894,7 @@ async function main(args)
 }
 
 module.exports = { ...assent, GitHub_api, collect_actors, agreement_texts, registry_snapshot,
-    read_receipts, append_receipt, ingest_form, ingest_comment, additional_actors, check_repository,
+    read_receipts, append_receipt, ingest_form, ingest_comment, ingest_owner_import, additional_actors, check_repository,
     advance_required_generation, advance_shared_generation, shared_snapshot,
     complete_shared_adoption, publish_records, main };
 

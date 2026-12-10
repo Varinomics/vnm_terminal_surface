@@ -2,7 +2,7 @@ name: Contribution coverage
 
 on:
   pull_request_target:
-    types: [opened, reopened, synchronize, edited, closed]
+    types: [opened, reopened, synchronize, edited, closed, labeled]
   issue_comment:
     types: [created]
   workflow_run:
@@ -25,6 +25,8 @@ permissions:
 jobs:
   contribution-coverage:
     if: >-
+      (github.event_name != 'pull_request_target' || github.event.action != 'labeled' ||
+       github.event.label.name == 'Authorize Varinomics import') &&
       (github.event_name != 'issue_comment' ||
        (github.event.issue.pull_request && startsWith(github.event.comment.body, '/cla '))) &&
       (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request_review')

@@ -4,6 +4,8 @@ const crypto = require("node:crypto");
 
 const VERSION = "v1.1";
 const SHARED_VERSION = "v1.2";
+const OWNER_IMPORT_LABEL = "Authorize Varinomics import";
+const OWNER_IMPORT_DESCRIPTION = "I authorize publishing this Varinomics-owned material under this repository's license.";
 const SHARED_SCOPE = Object.freeze({
     id: "varinomics-projects-v1.2", repository: "Varinomics/vnm_terminal_surface",
     repository_id: 1245772346, owner_id: 279548135
@@ -36,7 +38,7 @@ function valid_id(value)    { return Number.isSafeInteger(value) && value > 0; }
 function valid_hash(value)  { return typeof value === "string" && /^[a-f0-9]{64}$/.test(value); }
 function valid_head(value)  { return typeof value === "string" && /^[a-f0-9]{40}$/.test(value); }
 function record_id(value)   { return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{2,159}$/.test(value); }
-function receipt_id(value)  { return /^(?:comment|issue)-\d+$/.test(value); }
+function receipt_id(value)  { return /^(?:comment|issue|owner-import)-\d+$/.test(value); }
 
 function email_digest(email)
 {
@@ -370,6 +372,9 @@ async function capture_receipt(api, repository, event, context, registry, texts)
 
 function validate_receipt(receipt, registry, texts)
 {
+    if (receipt.kind === "owner-import-review") {
+        return validate_owner_import_review(receipt, registry);
+    }
     const form = receipt.schema_version === 2;
     const valid_source = form
         ? valid_id(receipt.issue_id) && receipt.id === `issue-${receipt.issue_id}` &&
@@ -537,25 +542,19 @@ async function review_material(api, repository, pr, registry, receipts)
     if (disclosure.origin !== "imported-or-adapted" || disclosure.paths.length === 0) {
         return false;
     }
-    for (const file of disclosure.paths) {
-        const encoded = file.split("/").map(encodeURIComponent).join("/");
-        try {
-            const record = await api.request("GET", `/repos/${repository}/contents/${encoded}?ref=${pr.head.sha}`);
-            if (record.type !== "file") {
-                return false;
-            }
-        }
-        catch (error) {
-            if (error.status === 404) {
-                return false;
-            }
-            throw error;
-        }
+    if (!await tracked_provenance(api, repository, pr.head.sha, disclosure.paths)) {
+        return false;
     }
     const explicit = active_receipts(receipts, registry).filter(receipt =>
-        receipt.kind === "import-review" && receipt.pull_request === pr.number && receipt.head_sha === pr.head.sha);
+        receipt.pull_request === pr.number && receipt.head_sha === pr.head.sha);
     for (const receipt of explicit) {
-        if (await maintainer(api, repository, receipt.login)) {
+        if (receipt.kind === "import-review" && await maintainer(api, repository, receipt.login)) {
+            return true;
+        }
+        if (receipt.kind === "owner-import-review" && receipt.github_id === pr.user?.id &&
+            canonical_json(receipt.provenance_paths) === canonical_json(provenance_paths(disclosure)) &&
+            await owner_import_author(api, repository, pr.user, registry))
+        {
             return true;
         }
     }
@@ -576,7 +575,153 @@ async function review_material(api, repository, pr, registry, receipts)
     return false;
 }
 
-function signing_prompt(pr, outcome, material_ok, shared = null)
+function provenance_paths(disclosure)
+{
+    return [...new Set(disclosure.paths)].sort();
+}
+
+async function tracked_provenance(api, repository, head, paths)
+{
+    const records = [];
+    for (const file of paths) {
+        const encoded = file.split("/").map(encodeURIComponent).join("/");
+        try {
+            const record = await api.request("GET", `/repos/${repository}/contents/${encoded}?ref=${head}`);
+            if (record.type !== "file") {
+                return null;
+            }
+            records.push(record);
+        }
+        catch (error) {
+            if (error.status === 404) {
+                return null;
+            }
+            throw error;
+        }
+    }
+    return records;
+}
+
+function first_party_sources(records, organization)
+{
+    const sources = [];
+    for (const record of records) {
+        if (record.encoding !== "base64" || typeof record.content !== "string") {
+            return null;
+        }
+        const visible = visible_disclosure_text(Buffer.from(record.content, "base64").toString("utf8"));
+        const origins = [...visible.matchAll(/^(?:[-*][ \t]+)?(?:Source repository|Repository):[ \t]*(.+)$/gmi)];
+        const source = origins.length === 1 &&
+            /^https:\/\/github\.com\/([a-z0-9-]+)\/([a-z0-9_.-]+)\/?$/i.exec(origins[0][1].trim());
+        if (!source || source[1].toLowerCase() !== organization?.toLowerCase() ||
+            source[2] === "." || source[2] === "..")
+        {
+            return null;
+        }
+        sources.push(`${organization}/${source[2]}`);
+    }
+    return sources;
+}
+
+function is_owner_import_custodian(user, registry)
+{
+    return !!registry.shared_signing && user?.type === "User" && registry.custodians.includes(user.id);
+}
+
+async function owner_import_author(api, repository, user, registry)
+{
+    if (!is_owner_import_custodian(user, registry)) {
+        return false;
+    }
+    const permission = await api.request("GET", `/repos/${repository}/collaborators/${encodeURIComponent(user.login)}/permission`);
+    return permission.permission === "admin" && permission.user?.id === user.id;
+}
+
+async function offer_owner_import(api, repository, pr, registry, repo)
+{
+    if (repo.owner?.id !== SHARED_SCOPE.owner_id || !is_owner_import_custodian(pr.user, registry)) {
+        return false;
+    }
+    const disclosure = material_disclosure(pr.body || "");
+    if (disclosure.origin !== "imported-or-adapted" || disclosure.invalid_paths || !disclosure.paths.length ||
+        !await owner_import_author(api, repository, pr.user, registry))
+    {
+        return false;
+    }
+    const records = await tracked_provenance(api, repository, pr.head.sha, provenance_paths(disclosure));
+    return !!(records && first_party_sources(records, repo.owner.login));
+}
+
+class Owner_import_input_error extends Error {}
+
+function require_owner_import(condition, message)
+{
+    if (!condition) {
+        throw new Owner_import_input_error(message);
+    }
+}
+
+async function capture_owner_import_review(api, repository, event, context, registry, repo)
+{
+    const pr = event.pull_request;
+    const author = event.sender;
+    require_value(context.event_name === "pull_request_target" && event.action === "labeled" &&
+        event.label?.name === OWNER_IMPORT_LABEL && event.label.description === OWNER_IMPORT_DESCRIPTION &&
+        repo.id === registry.repository_id && repo.owner?.id === SHARED_SCOPE.owner_id &&
+        event.repository?.id === repo.id && pr?.base?.repo?.id === repo.id &&
+        valid_id(pr.number) && valid_id(pr.id) && valid_head(pr.head?.sha) &&
+        context.workflow_ref === `${repository}/.github/workflows/contribution-coverage.yml@refs/heads/${repo.default_branch}`,
+        "Use the repository's authorization label on your own open pull request.");
+    require_owner_import(pr.state === "open" && author?.id === pr.user?.id &&
+        await owner_import_author(api, repository, author, registry),
+        "Only the pull request author who is an authorized Varinomics records custodian and administrator can record this decision.");
+    const current = await api.request("GET", `/repos/${repository}/pulls/${pr.number}`);
+    const disclosure = material_disclosure(pr.body || "");
+    const paths = provenance_paths(disclosure);
+    require_owner_import(current.id === pr.id && current.state === "open" && current.user?.id === author.id &&
+        current.base?.repo?.id === repo.id && current.head.sha === pr.head.sha &&
+        text_digest(current.body || "") === text_digest(pr.body || ""),
+        "The pull request changed after you selected the label. Review the current revision and select it again.");
+    require_owner_import(disclosure.origin === "imported-or-adapted" && !disclosure.invalid_paths && paths.length > 0,
+        "Disclose the imported material and its tracked provenance before authorizing it.");
+    const records = await tracked_provenance(api, repository, pr.head.sha, paths);
+    require_owner_import(records, "Disclose the imported material and its tracked provenance before authorizing it.");
+    const sources = first_party_sources(records, repo.owner.login);
+    require_owner_import(sources, "The authorization label is for disclosed sources in Varinomics repositories.");
+    const license = await api.request("GET", `/repos/${repository}/contents/LICENSE?ref=${pr.head.sha}`);
+    require_owner_import(license.type === "file" && valid_head(license.sha),
+        "The receiving repository's licence must be tracked in the pull request.");
+    return validate_owner_import_review({
+        schema_version: 1, id: `owner-import-${context.run_id}`, kind: "owner-import-review",
+        repository_id: repo.id, owner_id: repo.owner.id, pull_request: pr.number,
+        head_sha: pr.head.sha, provenance_paths: paths, source_repositories: sources, licence_blob_sha: license.sha,
+        github_id: author.id, login: author.login, label: event.label.name, assent_text: event.label.description,
+        event: { name: context.event_name, action: event.action, actor_id: author.id, run_id: context.run_id,
+            run_attempt: context.run_attempt, workflow_ref: context.workflow_ref }
+    }, registry);
+}
+
+function validate_owner_import_review(receipt, registry)
+{
+    require_value(receipt.schema_version === 1 && receipt.id === `owner-import-${receipt.event?.run_id}` &&
+        receipt.repository_id === registry.repository_id && receipt.owner_id === SHARED_SCOPE.owner_id &&
+        valid_id(receipt.pull_request) && valid_head(receipt.head_sha) && valid_head(receipt.licence_blob_sha) &&
+        Array.isArray(receipt.provenance_paths) && receipt.provenance_paths.length > 0 &&
+        receipt.provenance_paths.every(file => typeof file === "string" && file.length > 0) &&
+        Array.isArray(receipt.source_repositories) &&
+        receipt.source_repositories.length === receipt.provenance_paths.length &&
+        receipt.source_repositories.every(repo => typeof repo === "string" && /^Varinomics\/[A-Za-z0-9_.-]+$/i.test(repo)) &&
+        valid_id(receipt.github_id) && typeof receipt.login === "string" &&
+        /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(receipt.login) &&
+        receipt.label === OWNER_IMPORT_LABEL && receipt.assent_text === OWNER_IMPORT_DESCRIPTION &&
+        receipt.event?.name === "pull_request_target" && receipt.event.action === "labeled" &&
+        receipt.event.actor_id === receipt.github_id && /^\d+$/.test(receipt.event.run_id) &&
+        /^\d+$/.test(receipt.event.run_attempt) && typeof receipt.event.workflow_ref === "string",
+        "An owner import receipt must retain its authorization and the exact reviewed pull request revision.");
+    return receipt;
+}
+
+function signing_prompt(pr, outcome, material_ok, shared = null, owner_import = false)
 {
     const repository = `https://github.com/${SHARED_SCOPE.repository}`;
     const docs = `${repository}/blob/master/docs/contributions/`;
@@ -613,6 +758,11 @@ function signing_prompt(pr, outcome, material_ok, shared = null)
         else
         if (disclosure.paths.length === 0 || disclosure.invalid_paths) {
             body += "Please list the tracked, repository-relative provenance files under `Provenance records:`.\n";
+        }
+        else
+        if (owner_import) {
+            body += `Please choose **Labels → ${OWNER_IMPORT_LABEL}** to confirm that Varinomics owns the material ` +
+                "and authorizes publishing it under this repository's licence.\n";
         }
         else {
             body += "Please have a maintainer verify the provenance and licence obligations, then approve this revision in GitHub. " +
@@ -676,10 +826,11 @@ function require_retained_records(previous, proposed)
 }
 
 module.exports = {
-    VERSION, SHARED_VERSION, SHARED_SCOPE, AGREEMENT_PATHS,
+    VERSION, SHARED_VERSION, SHARED_SCOPE, AGREEMENT_PATHS, OWNER_IMPORT_LABEL, OWNER_IMPORT_DESCRIPTION,
     Signing_form_error,
     require_value, sha256, text_digest, email_digest, valid_id, valid_hash,
     timestamp, status_contexts, validate_registry, empty_registry, upgrade_empty_registry,
-    parse_command, capture_receipt, validate_receipt, evaluate_coverage, review_material,
+    parse_command, capture_receipt, capture_owner_import_review, offer_owner_import, Owner_import_input_error,
+    validate_receipt, evaluate_coverage, review_material,
     signing_prompt, require_retained_records, canonical_json, shared_status_context
 };

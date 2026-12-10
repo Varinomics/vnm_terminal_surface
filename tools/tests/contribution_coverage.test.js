@@ -601,6 +601,35 @@ test("a shared receipt clears the signing request while a disclosed import still
     assert.doesNotMatch(updated, /sign the CLA|issues\/new\?template=/);
 });
 
+test("an unavailable owner-label offer preserves independently verified CLA coverage", async () => {
+    const fixture = shared_repository_api([await shared_receipt()]);
+    fixture.registries.get(SHARED_CONSUMER).custodians.push(AUTHOR_A);
+    const pull = pr();
+    pull.user.type = "User";
+    pull.body = "Material origin: imported-or-adapted\nProvenance records: THIRD_PARTY/synthetic.md\n";
+    const request = fixture.api.request;
+    let prompt;
+    let offer_attempted = false;
+    fixture.api.request = async (method, route, body) => {
+        if (route.endsWith(`/pulls/${pull.number}`)) { return pull; }
+        if (route.includes("/contents/THIRD_PARTY/")) { return { type: "file" }; }
+        if (route.endsWith("/collaborators/author-a/permission")) {
+            offer_attempted = true;
+            throw new Error("Synthetic GitHub collaborator lookup outage");
+        }
+        if (method === "POST" && route.endsWith("/comments")) {
+            prompt = body.body;
+        }
+        return request(method, route, body);
+    };
+    assert.equal(await checker.check_repository(fixture.api, SHARED_CONSUMER, null, "https://example.invalid/run"), false);
+    assert.equal(offer_attempted, true);
+    assert.equal(fixture.statuses.get(`${SHARED_CONSUMER}:${checker.status_contexts(0)[0]}`), "success");
+    assert.equal(fixture.statuses.get(`${SHARED_CONSUMER}:${checker.shared_status_context(0)}`), "success");
+    assert.equal(fixture.statuses.get(`${SHARED_CONSUMER}:${checker.status_contexts(0)[1]}`), "failure");
+    assert.match(prompt, /maintainer verify the provenance and licence obligations/);
+});
+
 test("scheduled refresh reuses new shared assent once and preserves outstanding material review", async () => {
     const fixture = shared_repository_api();
     const context = checker.shared_status_context(0);

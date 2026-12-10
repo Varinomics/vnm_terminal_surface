@@ -235,6 +235,22 @@ must inspect the licence and obligations. Ordinary original work uses
 **Original changes only**. Existing descriptions can keep an unambiguous
 `Material origin: original` or `Material origin: imported-or-adapted` line.
 
+When all disclosed imported material is owned by Varinomics, an authorised
+Varinomics records custodian who administers the repository can select
+**Authorize Varinomics import** under **Labels** on their own pull request.
+Each provenance file names its source on a `Repository: https://github.com/Varinomics/…` line.
+This action authorises publishing the disclosed material under the receiving
+repository's licence and records the import review for the current revision.
+The existing provenance files and the recorded decision together document the
+import. GitHub clears the label after the checker files the decision under
+`owner-import-reviews/v1/` in `contribution-records`. Select the label again
+if the commit or disclosed provenance paths change. Third-party material still
+requires the ordinary review of its documented rights and obligations.
+
+An erroneous owner import decision remains in the history. Use the existing
+invalid-receipt correction procedure with its `owner-import-<run ID>` receipt
+identifier to stop relying on it.
+
 ## Changes, corrections and exceptions
 
 A recorded corporate-authorisation ending stops automatic reliance on that

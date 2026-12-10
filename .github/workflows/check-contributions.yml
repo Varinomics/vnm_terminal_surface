@@ -16,10 +16,12 @@ permissions:
 
 jobs:
   retain-assent:
-    name: Retain authenticated CLA comment
+    name: Retain authenticated contribution decision
     if: >-
-      github.event_name == 'issue_comment' && github.event.action == 'created' &&
-      github.event.issue.pull_request && startsWith(github.event.comment.body, '/cla ')
+      (github.event_name == 'issue_comment' && github.event.action == 'created' &&
+       github.event.issue.pull_request && startsWith(github.event.comment.body, '/cla ')) ||
+      (github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
+       github.event.label.name == 'Authorize Varinomics import')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -38,7 +40,7 @@ jobs:
             tools/contribution_assent.js
             docs/contributions
           sparse-checkout-cone-mode: false
-      - name: Retain the original created comment
+      - name: Retain the original contribution event
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: node tools/contribution_coverage.js ingest

@@ -79,6 +79,11 @@ licence and provenance before approving the import in normal pull-request
 review. A successful CLA check does not represent that import decision, and
 ordinary original changes need no separate protected-branch material ledger.
 
+An authorised Varinomics custodian can record the permission and review in one
+step for Varinomics-owned imports to their own pull request. The
+[owner import label](administration.md#authorship-and-third-party-review)
+records the decision alongside the existing provenance.
+
 Existing third-party notices and licence records remain the starting
 inventory for older material. Adding this process does not certify their
 completeness, manufacture historic grants or establish that all existing
