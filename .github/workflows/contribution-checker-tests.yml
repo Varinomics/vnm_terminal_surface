@@ -1,0 +1,32 @@
+name: Contribution checker tests
+
+on:
+  pull_request:
+    paths:
+      - tools/contribution_*.js
+      - tools/tests/contribution_coverage.test.js
+      - docs/contributions/**
+      - .github/workflows/contribution*.yml
+      - .github/workflows/check-contributions.yml
+  push:
+    branches: [master]
+    paths:
+      - tools/contribution_*.js
+      - tools/tests/contribution_coverage.test.js
+      - docs/contributions/**
+      - .github/workflows/contribution*.yml
+      - .github/workflows/check-contributions.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contribution-checker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: node --test tools/tests/contribution_coverage.test.js

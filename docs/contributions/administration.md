@@ -1,20 +1,21 @@
 # Contribution agreement administration
 
 This procedure administers the [contribution policy](contribution-policy.md).
-Ordinary contributors accept online in their pull request. Maintainers do
+Ordinary contributors accept online in the linked signing thread. Maintainers do
 not manually register each signer or publish a separate material-review
 record for every change.
 
 ## Automatic acceptance and evidence
 
 The trusted CLA workflow asks uncovered contributors to read the applicable
-[individual](individual-cla-v1.1.md) or
-[corporate](corporate-cla-v1.1.md) agreement and reply with the displayed
+[individual](individual-cla-v1.2.md) or
+[corporate](corporate-cla-v1.2.md) agreement and reply with the displayed
 acceptance command. It processes the authenticated comment-creation event,
 not an arbitrary quoted statement or text supplied by another account.
-The acceptance is recorded automatically on the repository's protected
-`contribution-records` branch and reused for future pull requests to that
-repository under the same agreement version and contributing capacity.
+Version 1.2 acceptance is recorded on the canonical source repository's
+protected `contribution-records` branch and reused across adopting Projects
+under the same agreement version and contributing capacity. Version 1.1
+receipts remain repository-specific and are retained unchanged.
 
 Keep the exact agreement bytes and SHA-256 digest with each acceptance.
 Agreement text is canonical UTF-8 with LF line endings. Preserve the
@@ -26,11 +27,12 @@ work. The retained receipt and agreement snapshot survive later edits or
 deletion of the source comment; editable comments and temporary Actions logs
 alone are not the archive.
 
-The immutable receipt path is
-`assents/v1.1/COMMENT_ID.json` on `contribution-records`, with an accepted
-agreement snapshot and workflow run/event reference. The online-signing
-records have their own schema; adding this capability does not rewrite
-published 1.0 agreements or legacy evidence.
+The immutable receipt paths are `assents/v1.1/COMMENT_ID.json` for existing
+repository-specific signing and import review, and
+`assents/v1.2/COMMENT_ID.json` for new cross-project signing. Each agreement
+receipt retains the accepted text and workflow run/event reference. New shared
+receipts also retain the explicit scope and numeric source/organisation
+identities. Published 1.0 and 1.1 agreements and receipts are not rewritten.
 
 The record branch uses the repository's existing write permissions:
 authorised repository writers and trusted automation using the repository's
@@ -64,6 +66,109 @@ are not a routine prerequisite; retain them privately only when an actual
 authority question, correction, separate permission or legal matter needs
 them. Follow [privacy and retention](privacy.md).
 
+## Shared adoption and corrections
+
+The canonical public source is `Varinomics/vnm_terminal_surface`, repository
+ID `1245772346`, within the Varinomics organisation, ID `279548135`. A matching
+name alone is insufficient. Consumers verify both numeric identities and the
+source's explicit adoption list before using its v1.2 receipts. They do not
+reuse its v1.1 receipts, commit-email aliases, exact-head exceptions or import
+approvals. Their own existing receipts and identity records remain applicable.
+
+To enable the source, retain its existing `coverage.json` fields and published
+agreement entries, add the two v1.2 agreement paths and actual text digests,
+then add this `shared_signing` object. Use the real signing pull request and
+the exact repository IDs and contribution rulesets being adopted:
+
+```json
+{
+  "schema_version": 1,
+  "scope_id": "varinomics-projects-v1.2",
+  "role": "source",
+  "signing_pull_request": 71,
+  "adopters": [
+    {
+      "repository": "Varinomics/vnm_terminal",
+      "repository_id": 1245712579,
+      "ruleset_id": 26672865,
+      "shared_ruleset_id": null
+    }
+  ]
+}
+```
+
+The signing pull-request number above illustrates the field; select the actual
+published policy/signing thread. This field is a discovery link, not an
+authority boundary: an authenticated v1.2 acceptance in any source-repository
+pull request has the same scope. Changing the link does not invalidate earlier
+receipts. Create a separate shared-only required-status
+ruleset for each adopter and replace `shared_ruleset_id: null` with its actual
+ID before publishing. It must differ from the local contribution ruleset ID.
+Give it the same default-branch coverage and existing owner direct-maintenance
+policy, without broadening bypass access. It initially requires the next source
+`cla/shared-coverage (records N)` context, bound to GitHub Actions app `15368`.
+An unset ID is rejected rather than installing partial protection.
+
+This control object is an adoption decision,
+not an executed contributor agreement. It contains no assent or ownership
+assertion. New Projects can be added later without making existing v1.2 signers
+accept again. Keep every existing adopter entry so later corrections still
+reach its required checks; repository renames or ruleset replacement require
+an explicit migration preserving that correction boundary.
+
+Publish with the existing `publish-records` command against the source and its
+contribution ruleset. The administrator's token must be authorised for the
+source and each listed adopter's records and rulesets. Contributor workflows
+retain their repository-scoped tokens; they acquire no cross-repository write
+permission. Do not put an administrator token into those workflows.
+
+Publication first advances every adopter's required
+`cla/shared-coverage (records N)` context in its separate shared-only ruleset
+to the next source generation, bound to GitHub Actions app `15368`. It then
+advances the source's own required
+generation and publishes the source controls. Only after those fences exist
+does it enable new adopters' local `shared_signing` reference and advance their
+local generation. Existing local coverage and material-review contexts remain
+required in their existing local ruleset. Local and source administrators
+write distinct ruleset resources, so concurrent whole-ruleset updates cannot
+overwrite each other's required contexts. An old shared result cannot satisfy
+a new source correction.
+
+Use this same source publication path for disputed shared receipts and ended
+shared corporate authority. Retain the original receipt and append the
+correction to the source controls. Additive genuine assent creates no new
+control generation and requires no repository-by-repository signature.
+Source corrections never approve imported material or provide another rights
+holder's permission.
+
+If publication fails before the source changes, retry with the still-current
+proposed source controls. Already advanced required contexts remain closed
+and the tool recognises that interrupted-next state. If the source changed
+but a new adopter's local installation was interrupted, run:
+
+```text
+node tools/contribution_coverage.js resume-shared-adoption --repository Varinomics/vnm_terminal_surface
+```
+
+This verifies the required shared generation before completing local adoption;
+it neither changes assent nor rewinds a required check. After publication,
+run each affected repository's existing Contribution coverage workflow for
+pending pull requests. A new source assent is also visible on each adopter's
+next ordinary PR event or explicit coverage rerun. Cross-repository writes,
+scheduled polling and repeated contributor signatures are unnecessary.
+
+### Owner contributions
+
+The existing owner route for ordinary direct maintenance pushes remains
+available without a CLA or a fabricated acceptance receipt. It confers no
+third-party rights. For pull requests, reuse the owner's applicable genuine
+individual/corporate receipt, or document a sufficient separately established
+rights basis through the existing exact-contribution exception procedure.
+Ownership of a GitHub account, repository or company does not itself prove
+ownership of every author's work. Do not populate an owner exception merely
+because that account can administer the repository. Imports still require
+actual licence and permission review.
+
 ## Individual and company capacity
 
 An individual acceptance grants the rights that person controls. A corporate
@@ -83,12 +188,12 @@ acceptance or a sufficient separate grant. A new employer or rights holder
 requires new appropriate acceptance; company affiliation alone does not
 extend an existing grant to another Entity.
 
-The commands are `/cla agree individual v1.1` and
-`/cla agree corporate v1.1 {"company":"Exact legal entity","role":"Position or signing authority"}`.
+The shared commands are `/cla agree individual v1.2` and
+`/cla agree corporate v1.2 {"company":"Exact legal entity","role":"Position or signing authority"}`.
 Corporate acceptance may include `"authors":["@alice","@bob"]` for other
 authors whose rights are controlled by the representative. A representative
 with a matching corporate acceptance can later use
-`/cla authorize v1.1 {"company":"Exact legal entity","authors":["@alice"]}`.
+`/cla authorize v1.2 {"company":"Exact legal entity","authors":["@alice"]}`.
 Only authenticated newly created comments are processed as assent; each
 named handle is resolved to its numeric GitHub identity in the retained
 record. The accepting representative must actually control the stated rights.
@@ -180,16 +285,19 @@ signing or ordinary pull requests.
 
 ## Agreement versions and historic work
 
-Published 1.0 agreements remain byte-for-byte unchanged. Their old email
-execution route is not the current online workflow. Version 1.1 has its own
-identifier, exact text and acceptance evidence; no signature is silently
-migrated between versions. A new version requires a new appropriate online
-acceptance when it is adopted.
+Published 1.0 and 1.1 agreements remain byte-for-byte unchanged. Version 1.0's
+email execution route is not the current online workflow. Version 1.1 remains
+repository-specific. Version 1.2 has a new identifier, express cross-project
+scope, exact text and acceptance evidence; no signature is silently migrated.
+An existing v1.1 acceptance still covers its original Project. Using its
+signer's rights in another Project requires an actual sufficient grant, such
+as one genuine v1.2 acceptance.
 
 Acceptance grants the relevant rights actually controlled by the accepting
 person or named Entity in original Contributions intentionally submitted to
-this repository before or after acceptance. It begins at actual acceptance,
-not at an invented past signature. Merely publishing this process does not
+the Projects within the version actually accepted before or after acceptance.
+It begins at actual acceptance, or later adoption under v1.2, not at an invented
+past signature. Merely publishing this process does not
 prove that all existing code can be offered under alternative terms, and it
 does not grant another owner's rights in historic or imported material.
 Lost or genuinely disputed evidence must be recovered or replaced by a

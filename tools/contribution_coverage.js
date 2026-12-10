@@ -8,7 +8,7 @@ const { AGREEMENT_PATHS, require_value, sha256, text_digest, email_digest, valid
     status_contexts, validate_registry, empty_registry, require_retained_records } = assent;
 const RECORDS_BRANCH = "contribution-records";
 const RECORDS_PATH   = "coverage.json";
-const RECEIPTS_PATH  = "assents/v1.1";
+const RECEIPT_ROOTS = ["assents/v1.1", "assents/v1.2"];
 const SOURCE_ROOT   = path.resolve(__dirname, "..");
 class GitHub_api
 {
@@ -159,7 +159,7 @@ async function collect_actors(api, repository, pr)
     return actors;
 }
 
-async function advance_required_generation(api, repository, ruleset_id, current_generation, default_branch)
+async function contribution_ruleset(api, repository, ruleset_id, default_branch)
 {
     const route = `/repos/${repository}/rulesets/${ruleset_id}`;
     const ruleset = await api.request("GET", route);
@@ -176,29 +176,62 @@ async function advance_required_generation(api, repository, ruleset_id, current_
         "The contribution ruleset must protect the default branch without exclusions.");
     const required = ruleset.rules.filter(rule => rule.type === "required_status_checks");
     require_value(required.length === 1, "The contribution ruleset needs one required-status rule.");
-    const checks = required[0].parameters.required_status_checks;
+    return { route, ruleset, required: required[0] };
+}
+
+async function write_ruleset(api, selected)
+{
+    const { route, ruleset } = selected;
+    await api.request("PUT", route, {
+        name: ruleset.name, target: ruleset.target, enforcement: ruleset.enforcement,
+        bypass_actors: ruleset.bypass_actors || [], conditions: ruleset.conditions, rules: ruleset.rules
+    });
+}
+
+async function advance_required_generation(api, repository, ruleset_id, current_generation, default_branch)
+{
+    const selected = await contribution_ruleset(api, repository, ruleset_id, default_branch);
+    const checks = selected.required.parameters.required_status_checks;
     const current = status_contexts(current_generation);
     const next    = status_contexts(current_generation + 1);
     const has_current = current.every(context => checks.some(check => check.context === context));
     const has_next    = next.every(context => checks.some(check => check.context === context));
     require_value(has_current !== has_next,
         "The contribution ruleset does not identify the current or interrupted-next records generation.");
-    const selected = has_current ? current : next;
-    require_value(selected.every(context => checks.some(check =>
+    const active = has_current ? current : next;
+    require_value(active.every(context => checks.some(check =>
         check.context === context && valid_id(check.integration_id))),
         "Required contribution checks must be bound to their GitHub Actions source app.");
     if (has_next) {
         return;
     }
-    required[0].parameters.required_status_checks = checks.map(check => {
+    selected.required.parameters.required_status_checks = checks.map(check => {
         const index = current.indexOf(check.context);
         return index < 0 ? check : { ...check, context: next[index] };
     });
     // This is the publication boundary: old evidence can no longer satisfy the merge contract.
-    await api.request("PUT", route, {
-        name: ruleset.name, target: ruleset.target, enforcement: ruleset.enforcement,
-        bypass_actors: ruleset.bypass_actors || [], conditions: ruleset.conditions, rules: ruleset.rules
-    });
+    await write_ruleset(api, selected);
+}
+
+async function advance_shared_generation(api, repository, ruleset_id, generation, default_branch, adopting)
+{
+    const selected = await contribution_ruleset(api, repository, ruleset_id, default_branch);
+    const checks = selected.required.parameters.required_status_checks;
+    const current = assent.shared_status_context(generation);
+    const next    = assent.shared_status_context(generation + 1);
+    const shared = checks.filter(check => /^cla\/shared-coverage \(records \d+\)$/.test(check.context));
+    require_value(checks.length === shared.length,
+        "The shared-only ruleset must be separate from local contribution checks.");
+    require_value((shared.length === 1 && [current, next].includes(shared[0].context) &&
+        shared[0].integration_id === 15368) || (adopting && shared.length === 0),
+        "The adopter must require the current shared generation from GitHub Actions.");
+    if (shared[0]?.context === next) {
+        return;
+    }
+    selected.required.parameters.required_status_checks = shared.length === 0
+        ? [...checks, { context: next, integration_id: 15368 }]
+        : checks.map(check => check.context === current ? { ...check, context: next } : check);
+    await write_ruleset(api, selected);
 }
 
 function agreement_texts()
@@ -228,12 +261,12 @@ async function read_receipts(api, repository, snapshot, texts)
         "The complete signing-receipt inventory could not be read.");
     const receipts = [];
     for (const entry of tree.tree) {
-        if (entry.path.startsWith(`${RECEIPTS_PATH}/`) && entry.type === "blob") {
-            require_value(new RegExp(`^${RECEIPTS_PATH}/\\d+\\.json$`).test(entry.path),
+        if (RECEIPT_ROOTS.some(root => entry.path.startsWith(`${root}/`)) && entry.type === "blob") {
+            require_value(/^assents\/v1\.[12]\/\d+\.json$/.test(entry.path),
                 "The signing evidence contains an unexpected receipt path.");
             const file = await api.request("GET", `/repos/${repository}/git/blobs/${entry.sha}`);
             const receipt = assent.validate_receipt(decode_file(file), snapshot.registry, texts);
-            require_value(entry.path === `${RECEIPTS_PATH}/${receipt.comment_id}.json`,
+            require_value(entry.path === receipt_path(receipt),
                 "The signing-receipt identity does not match its immutable path.");
             receipts.push(receipt);
         }
@@ -241,9 +274,41 @@ async function read_receipts(api, repository, snapshot, texts)
     return receipts;
 }
 
+function require_shared_owner(repo, repository_id)
+{
+    require_value(repo.id === repository_id && repo.owner?.id === assent.SHARED_SCOPE.owner_id,
+        "Shared contribution coverage requires the adopted repository and current Varinomics owner identities.");
+}
+
+async function shared_snapshot(api, repository, repo, snapshot, texts, receipts)
+{
+    if (!snapshot.registry.shared_signing) {
+        return null;
+    }
+    require_shared_owner(repo, snapshot.registry.repository_id);
+    if (snapshot.registry.shared_signing.role === "source") {
+        return { ...snapshot, receipts, repository };
+    }
+    const source = assent.SHARED_SCOPE.repository;
+    require_shared_owner(await api.request("GET", `/repos/${source}`), assent.SHARED_SCOPE.repository_id);
+    const shared = await registry_snapshot(api, source);
+    validate_registry(shared.registry, assent.SHARED_SCOPE.repository_id, texts);
+    require_value(shared.registry.shared_signing?.role === "source" &&
+        shared.registry.shared_signing.adopters.some(adopter =>
+            adopter.repository_id === repo.id && adopter.repository === repository),
+        "The shared source has not adopted this repository identity.");
+    return { ...shared, repository: source, receipts: await read_receipts(api, source, shared, texts) };
+}
+
+function receipt_path(receipt)
+{
+    const version = receipt.agreement_id?.endsWith(assent.SHARED_VERSION) ? assent.SHARED_VERSION : assent.VERSION;
+    return `assents/${version}/${receipt.comment_id}.json`;
+}
+
 async function append_receipt(api, repository, receipt)
 {
-    const route = `/repos/${repository}/contents/${RECEIPTS_PATH}/${receipt.comment_id}.json`;
+    const route = `/repos/${repository}/contents/${receipt_path(receipt)}`;
     for (let attempt = 0; attempt < 5; ++attempt) {
         try {
             const existing = await api.request("GET", `${route}?ref=${RECORDS_BRANCH}`);
@@ -364,6 +429,14 @@ async function check_repository(api, repository, requested_number, target_url)
         const texts = agreement_texts();
         const registry = validate_registry(snapshot.registry, repo.id, texts);
         const receipts = await read_receipts(api, repository, snapshot, texts);
+        const shared = await shared_snapshot(api, repository, repo, snapshot, texts, receipts);
+        if (registry.shared_signing?.role === "adopter") {
+            contexts.push(assent.shared_status_context(shared.registry.generation));
+            for (const head of new Set(pulls.map(pr => pr.head.sha))) {
+                await post_status(api, repository, head, contexts[2], "pending",
+                    "Checking reusable contribution coverage.", target_url);
+            }
+        }
         const outcomes = new Map();
         for (const listed of pulls) {
             let pull = listed;
@@ -377,7 +450,7 @@ async function check_repository(api, repository, requested_number, target_url)
                     (async () => {
                         const actors = [...await collect_actors(api, repository, pull),
                             ...await additional_actors(api, pull.body || "")];
-                        return assent.evaluate_coverage(pull, actors, registry, receipts);
+                        return assent.evaluate_coverage(pull, actors, registry, receipts, shared);
                     })(),
                     assent.review_material(api, repository, pull, registry, receipts)
                 ]);
@@ -397,7 +470,7 @@ async function check_repository(api, repository, requested_number, target_url)
                 require_value(current.state === "open" && current.head.sha === pull.head.sha &&
                     text_digest(current.body || "") === text_digest(pull.body || ""),
                     "The PR head or disclosure changed during checking; the next event will recheck it.");
-                await update_prompt(api, repository, pull, assent.signing_prompt(pull, coverage, material_ok));
+                await update_prompt(api, repository, pull, assent.signing_prompt(pull, coverage, material_ok, shared));
             }
             catch (error) {
                 coverage.coverage_ok = false;
@@ -414,6 +487,11 @@ async function check_repository(api, repository, requested_number, target_url)
         const latest = await registry_snapshot(api, repository);
         require_value(assent.canonical_json(latest.registry) === assent.canonical_json(snapshot.registry),
             "Administrative rights evidence changed during checking; recheck under its new generation.");
+        if (shared && shared.repository !== repository) {
+            const latest_shared = await registry_snapshot(api, shared.repository);
+            require_value(assent.canonical_json(latest_shared.registry) === assent.canonical_json(shared.registry),
+                "Shared rights evidence changed during checking; recheck under its required generation.");
+        }
         for (const [head, outcome] of outcomes) {
             await post_status(api, repository, head, contexts[0], outcome.coverage_ok ? "success" : "failure",
                 outcome.coverage_ok ? "All declared authors have contribution rights coverage." :
@@ -421,6 +499,11 @@ async function check_repository(api, repository, requested_number, target_url)
             await post_status(api, repository, head, contexts[1], outcome.material_ok ? "success" : "failure",
                 outcome.material_ok ? "The material-origin and licence-review requirements are met." :
                     "Disclose origins and obtain current-head import review.", target_url);
+            if (contexts.length === 3) {
+                await post_status(api, repository, head, contexts[2], outcome.coverage_ok ? "success" : "failure",
+                    outcome.coverage_ok ? "All declared authors are covered under the current shared records." :
+                        "Contribution coverage is missing under the current shared records.", target_url);
+            }
         }
         return [...outcomes.values()].every(item => item.coverage_ok && item.material_ok);
     }
@@ -430,7 +513,7 @@ async function check_repository(api, repository, requested_number, target_url)
             if (failed_contexts.length === 0) {
                 const prior = await api.list(`/repos/${repository}/commits/${head}/statuses`);
                 failed_contexts = [...new Set(prior.map(item => item.context).filter(context =>
-                    /^(cla\/coverage|contributions\/material-review) \(records \d+\)$/.test(context)))];
+                    /^(cla\/coverage|cla\/shared-coverage|contributions\/material-review) \(records \d+\)$/.test(context)))];
             }
             for (const context of failed_contexts) {
                 await post_status(api, repository, head, context, "failure",
@@ -441,6 +524,54 @@ async function check_repository(api, repository, requested_number, target_url)
     }
 }
 
+async function shared_adopters(api, registry, texts)
+{
+    const targets = [];
+    for (const adopter of registry.shared_signing.adopters) {
+        const repo = await api.request("GET", `/repos/${adopter.repository}`);
+        require_shared_owner(repo, adopter.repository_id);
+        const snapshot = await registry_snapshot(api, adopter.repository);
+        validate_registry(snapshot.registry, repo.id, texts);
+        require_value(!snapshot.registry.shared_signing || snapshot.registry.shared_signing.role === "adopter",
+            "A shared adopter cannot replace another signing source.");
+        targets.push({ adopter, repo, snapshot });
+    }
+    return targets;
+}
+
+async function write_registry(api, repository, snapshot, registry)
+{
+    await api.request("PUT", `/repos/${repository}/contents/${RECORDS_PATH}`, {
+        branch: RECORDS_BRANCH, sha: snapshot.file_sha,
+        content: Buffer.from(JSON.stringify(registry, null, 2) + "\n").toString("base64"),
+        message: "Update controlled contribution rights evidence\n\nKeep corrections separate from additive online assent and advance the required merge generation before changing existing rights decisions."
+    });
+}
+
+async function complete_shared_adoption(api, registry, texts)
+{
+    require_value(registry.repository_id === assent.SHARED_SCOPE.repository_id &&
+        registry.shared_signing?.role === "source", "Resume adoption from the canonical shared source.");
+    for (const { adopter, repo, snapshot } of await shared_adopters(api, registry, texts)) {
+        const selected = await contribution_ruleset(api, adopter.repository, adopter.shared_ruleset_id, repo.default_branch);
+        require_value(selected.required.parameters.required_status_checks.some(check =>
+            check.context === assent.shared_status_context(registry.generation) && check.integration_id === 15368),
+            "Every adopter must require the published shared generation before enabling reuse.");
+        if (snapshot.registry.shared_signing) {
+            continue;
+        }
+        const proposed = structuredClone(snapshot.registry);
+        proposed.shared_signing = { schema_version: 1, scope_id: assent.SHARED_SCOPE.id,
+            role: "adopter", source_repository_id: assent.SHARED_SCOPE.repository_id };
+        validate_registry(proposed, repo.id, texts);
+        require_retained_records(snapshot.registry, proposed);
+        await advance_required_generation(api, adopter.repository, adopter.ruleset_id,
+            snapshot.registry.generation, repo.default_branch);
+        proposed.generation += 1;
+        await write_registry(api, adopter.repository, snapshot, proposed);
+    }
+}
+
 async function publish_records(api, repository, filename, ruleset_id)
 {
     const repo = await api.request("GET", `/repos/${repository}`);
@@ -448,16 +579,31 @@ async function publish_records(api, repository, filename, ruleset_id)
     const proposed = JSON.parse(fs.readFileSync(filename, "utf8"));
     require_value(proposed.generation === snapshot.registry.generation,
         "Edit a fresh copy of the current registry before publishing.");
-    validate_registry(proposed, repo.id, agreement_texts());
+    const texts = agreement_texts();
+    validate_registry(proposed, repo.id, texts);
     require_retained_records(snapshot.registry, proposed);
     require_value(valid_id(ruleset_id), "--ruleset must identify the installed contribution ruleset.");
+    if (proposed.shared_signing?.role === "source") {
+        require_shared_owner(repo, assent.SHARED_SCOPE.repository_id);
+        const targets = await shared_adopters(api, proposed, texts);
+        // Separate ruleset resources prevent a concurrent local PUT from overwriting the shared fence.
+        for (const { adopter, repo: target, snapshot: records } of targets) {
+            await advance_shared_generation(api, adopter.repository, adopter.shared_ruleset_id,
+                snapshot.registry.generation, target.default_branch, !records.registry.shared_signing);
+        }
+    }
+    else
+    if (proposed.shared_signing) {
+        require_value(snapshot.registry.shared_signing?.role === "adopter",
+            "Install new shared adoption through the source publication so its required check is fenced first.");
+        await shared_snapshot(api, repository, repo, { ...snapshot, registry: proposed }, texts, []);
+    }
     await advance_required_generation(api, repository, ruleset_id, snapshot.registry.generation, repo.default_branch);
     proposed.generation += 1;
-    await api.request("PUT", `/repos/${repository}/contents/${RECORDS_PATH}`, {
-        branch: RECORDS_BRANCH, sha: snapshot.file_sha,
-        content: Buffer.from(JSON.stringify(proposed, null, 2) + "\n").toString("base64"),
-        message: "Update controlled contribution rights evidence\n\nKeep corrections separate from additive online assent and advance the required merge generation before changing existing rights decisions."
-    });
+    await write_registry(api, repository, snapshot, proposed);
+    if (proposed.shared_signing?.role === "source") {
+        await complete_shared_adoption(api, proposed, texts);
+    }
     process.stdout.write(`Published administrative records generation ${proposed.generation}.\n`);
 }
 
@@ -524,6 +670,17 @@ async function main(args)
         await publish_records(api, repository, options.file, Number(options.ruleset));
         return;
     }
+    if (command === "resume-shared-adoption") {
+        require_value(repository === assent.SHARED_SCOPE.repository,
+            "Resume shared adoption from its canonical source repository.");
+        const repo = await api.request("GET", `/repos/${repository}`);
+        require_shared_owner(repo, assent.SHARED_SCOPE.repository_id);
+        const snapshot = await registry_snapshot(api, repository);
+        const texts = agreement_texts();
+        validate_registry(snapshot.registry, repo.id, texts);
+        await complete_shared_adoption(api, snapshot.registry, texts);
+        return;
+    }
     if (command === "ingest") {
         const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
         await ingest_comment(api, repository, event, { event_name: process.env.GITHUB_EVENT_NAME,
@@ -531,7 +688,8 @@ async function main(args)
             workflow_ref: process.env.GITHUB_WORKFLOW_REF });
         return;
     }
-    require_value(command === "check", "Use check, ingest, bootstrap, publish-records, validate-records or upgrade-empty-registry.");
+    require_value(command === "check",
+        "Use check, ingest, bootstrap, publish-records, resume-shared-adoption, validate-records or upgrade-empty-registry.");
     const target_url = process.env.GITHUB_RUN_ID
         ? `https://github.com/${repository}/actions/runs/${process.env.GITHUB_RUN_ID}`
         : `https://github.com/${repository}/actions/workflows/contribution-coverage.yml`;
@@ -544,7 +702,8 @@ async function main(args)
 
 module.exports = { ...assent, GitHub_api, collect_actors, agreement_texts, registry_snapshot,
     read_receipts, append_receipt, ingest_comment, additional_actors, check_repository,
-    advance_required_generation, publish_records, main };
+    advance_required_generation, advance_shared_generation, shared_snapshot,
+    complete_shared_adoption, publish_records, main };
 
 if (require.main === module) {
     main(process.argv.slice(2)).catch(error => {

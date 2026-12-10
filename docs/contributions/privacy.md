@@ -1,6 +1,6 @@
 # Contribution records: privacy and retention
 
-Published: **2026-11-06**.
+Published: **2026-12-10**.
 
 **Varinomics Ltd**, HE 434980, Agiou Athanasiou 59, 4102 Limassol, Cyprus,
 is the controller for the contribution-agreement records it administers.
@@ -41,7 +41,12 @@ or product telemetry.
 Comments and retained acceptance receipts in public repositories are public,
 including the company name if you choose corporate acceptance. Private
 repository records follow that repository's access permissions; they are
-not automatically published elsewhere. Commit metadata and public
+not automatically published elsewhere. Version 1.2 uses the explicitly public
+shared signing thread and receipt archive in `Varinomics/vnm_terminal_surface`;
+that acceptance remains public even if later Contributions go to private
+adopting Projects. Each adopting checker reads the shared receipt without
+publishing private contribution contents to that source. Existing private
+repository-specific receipts are not exported or broadened. Commit metadata and public
 origin/licence records keep their ordinary repository visibility. Recorded
 assent and agreement snapshots remain even if their original comment is
 edited or deleted.

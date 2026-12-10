@@ -3,15 +3,24 @@
 const crypto = require("node:crypto");
 
 const VERSION = "v1.1";
+const SHARED_VERSION = "v1.2";
+const SHARED_SCOPE = Object.freeze({
+    id: "varinomics-projects-v1.2", repository: "Varinomics/vnm_terminal_surface",
+    repository_id: 1245772346, owner_id: 279548135
+});
 const AGREEMENT_PATHS = {
     "individual-v1.0": "docs/contributions/individual-cla-v1.0.md",
     "corporate-v1.0":  "docs/contributions/corporate-cla-v1.0.md",
     "individual-v1.1": "docs/contributions/individual-cla-v1.1.md",
-    "corporate-v1.1":  "docs/contributions/corporate-cla-v1.1.md"
+    "corporate-v1.1":  "docs/contributions/corporate-cla-v1.1.md",
+    "individual-v1.2": "docs/contributions/individual-cla-v1.2.md",
+    "corporate-v1.2":  "docs/contributions/corporate-cla-v1.2.md"
 };
 const AGREEMENT_IDENTIFIERS = {
     "individual-v1.1": "Varinomics-ICLA-1.1",
-    "corporate-v1.1":  "Varinomics-CCLA-1.1"
+    "corporate-v1.1":  "Varinomics-CCLA-1.1",
+    "individual-v1.2": "Varinomics-ICLA-1.2",
+    "corporate-v1.2":  "Varinomics-CCLA-1.2"
 };
 
 function require_value(condition, message)
@@ -50,6 +59,42 @@ function status_contexts(generation)
     return ["cla/coverage", "contributions/material-review"].map(prefix => `${prefix} (records ${generation})`);
 }
 
+function shared_status_context(generation)
+{
+    status_contexts(generation);
+    return `cla/shared-coverage (records ${generation})`;
+}
+
+function validate_shared_signing(registry)
+{
+    const shared = registry.shared_signing;
+    if (!shared) {
+        return;
+    }
+    require_value(shared.schema_version === 1 && shared.scope_id === SHARED_SCOPE.id,
+        "Shared signing must identify the published cross-project scope.");
+    if (shared.role === "source") {
+        require_value(registry.repository_id === SHARED_SCOPE.repository_id &&
+            valid_id(shared.signing_pull_request) && Array.isArray(shared.adopters),
+            "Only the canonical source may retain shared assent and its adoption list.");
+        const repositories = new Set([SHARED_SCOPE.repository_id]);
+        for (const adopter of shared.adopters) {
+            require_value(valid_id(adopter.repository_id) && !repositories.has(adopter.repository_id) &&
+                /^Varinomics\/[A-Za-z0-9_.-]+$/.test(adopter.repository) && valid_id(adopter.ruleset_id) &&
+                valid_id(adopter.shared_ruleset_id) && adopter.shared_ruleset_id !== adopter.ruleset_id,
+                "Each adopter needs its stable identity and separate local and shared contribution rulesets.");
+            repositories.add(adopter.repository_id);
+        }
+        require_value(["individual-v1.2", "corporate-v1.2"].every(id =>
+            registry.agreements.some(agreement => agreement.id === id)),
+            "Publish both cross-project agreements before enabling shared signing.");
+        return;
+    }
+    require_value(shared.role === "adopter" && registry.repository_id !== SHARED_SCOPE.repository_id &&
+        shared.source_repository_id === SHARED_SCOPE.repository_id,
+        "An adopter must use the canonical shared signing source.");
+}
+
 function evidence(record, registry)
 {
     require_value(record_id(record.id) && record_id(record.evidence_id) &&
@@ -74,8 +119,9 @@ function validate_registry(registry, repository_id, texts)
             "A versioned agreement does not match its published text.");
         ids.add(agreement.id);
     }
-    require_value(Object.keys(AGREEMENT_IDENTIFIERS).every(id => ids.has(id)),
+    require_value(["individual-v1.1", "corporate-v1.1"].every(id => ids.has(id)),
         "The online individual and corporate agreements must be published before signing.");
+    validate_shared_signing(registry);
     const online = registry.online_signing;
     require_value(online && online.schema_version === 1,
         "The repository has not enabled the online-signing capability.");
@@ -152,14 +198,15 @@ function upgrade_empty_registry(previous, texts)
 function parse_command(body)
 {
     const text = body.trim();
-    if (text === `/cla agree individual ${VERSION}`) {
-        return { kind: "individual", agreement_id: "individual-v1.1", authors: [] };
+    const individual = /^\/cla agree individual (v1\.[12])$/.exec(text);
+    if (individual) {
+        return { kind: "individual", agreement_id: `individual-${individual[1]}`, authors: [] };
     }
-    const company = /^\/cla (agree corporate|authorize) v1\.1 (\{[\s\S]*\})$/.exec(text);
+    const company = /^\/cla (agree corporate|authorize) (v1\.[12]) (\{[\s\S]*\})$/.exec(text);
     if (company) {
         let fields;
         try {
-            fields = JSON.parse(company[2]);
+            fields = JSON.parse(company[3]);
         }
         catch {
             throw new Error("Use the copyable corporate CLA command with valid JSON company details.");
@@ -178,7 +225,7 @@ function parse_command(body)
         require_value(company[1] !== "authorize" || fields.authors?.length > 0,
             "An authorisation must identify at least one GitHub contributor.");
         return { kind: company[1] === "authorize" ? "authorization" : "corporate",
-            agreement_id: "corporate-v1.1", company: fields.company.trim(), role: fields.role || "",
+            agreement_id: `corporate-${company[2]}`, company: fields.company.trim(), role: fields.role || "",
             authors: fields.authors || [] };
     }
     const review = /^\/cla review imports ([a-f0-9]{40})$/.exec(text);
@@ -215,6 +262,11 @@ async function capture_receipt(api, repository, event, context, registry, texts)
         event.comment.user.id === event.sender?.id && event.comment.user.type === "User",
         "Only an authenticated human's newly created PR comment can record CLA assent.");
     const command = parse_command(event.comment.body);
+    if (command.agreement_id?.endsWith(SHARED_VERSION)) {
+        require_value(registry.repository_id === SHARED_SCOPE.repository_id &&
+            registry.shared_signing?.role === "source" && event.repository.owner?.id === SHARED_SCOPE.owner_id,
+            "Accept the cross-project agreement in the shared signing pull request linked by the CLA bot.");
+    }
     if (command.kind === "import-review") {
         require_value(await maintainer(api, repository, event.comment.user.login),
             "An import review must be recorded by a repository maintainer.");
@@ -239,6 +291,10 @@ async function capture_receipt(api, repository, event, context, registry, texts)
         receipt.agreement_identifier = AGREEMENT_IDENTIFIERS[command.agreement_id];
         receipt.agreement_sha256     = agreement.sha256;
         receipt.agreement_text       = texts[command.agreement_id].replace(/\r\n/g, "\n");
+        if (command.agreement_id.endsWith(SHARED_VERSION)) {
+            receipt.scope = { id: SHARED_SCOPE.id, owner_id: SHARED_SCOPE.owner_id,
+                source_repository_id: SHARED_SCOPE.repository_id };
+        }
     }
     if (command.company) {
         receipt.company = command.company;
@@ -265,6 +321,17 @@ function validate_receipt(receipt, registry, texts)
         "A signing receipt lacks its authenticated creation event and stable contributor identity.");
     timestamp(receipt.created_at, `${receipt.id}.created_at`);
     const command = parse_command(receipt.assent_text);
+    if (command.agreement_id?.endsWith(SHARED_VERSION)) {
+        require_value(registry.repository_id === SHARED_SCOPE.repository_id &&
+            registry.shared_signing?.role === "source" && receipt.scope?.id === SHARED_SCOPE.id &&
+            receipt.scope.owner_id === SHARED_SCOPE.owner_id &&
+            receipt.scope.source_repository_id === SHARED_SCOPE.repository_id,
+            "A shared receipt must retain its express cross-project scope and canonical source identity.");
+    }
+    else {
+        require_value(receipt.scope === undefined,
+            "Repository-specific assent and import review cannot acquire cross-project scope.");
+    }
     require_value(command.kind === receipt.kind && command.company === receipt.company &&
         (command.role === undefined || command.role === receipt.role) && command.head_sha === receipt.head_sha &&
         Array.isArray(receipt.authorized_authors) && receipt.authorized_authors.every(item =>
@@ -291,11 +358,24 @@ function active_receipts(receipts, registry)
     return receipts.filter(receipt => !invalid.has(receipt.id));
 }
 
-function evaluate_coverage(pr, actors, registry, receipts)
+function receipt_covers(id, registry, receipts)
 {
     const active = active_receipts(receipts, registry);
     const company_usable = (receipt, id) => !registry.online_signing.authority_endings.some(ending =>
         ending.receipt_id === receipt.id && (ending.github_id === null || ending.github_id === id));
+    const direct = active.some(receipt => receipt.github_id === id &&
+        (receipt.kind === "individual" || (receipt.kind === "corporate" && company_usable(receipt, id))));
+    const company = active.some(receipt => ["corporate", "authorization"].includes(receipt.kind) &&
+        company_usable(receipt, id) &&
+        receipt.authorized_authors.some(author => author.github_id === id) &&
+        active.some(signer => signer.kind === "corporate" && signer.github_id === receipt.github_id &&
+            signer.company === receipt.company && signer.agreement_id === receipt.agreement_id &&
+            company_usable(signer, id) && Date.parse(signer.created_at) <= Date.parse(receipt.created_at)));
+    return direct || company;
+}
+
+function evaluate_coverage(pr, actors, registry, receipts, shared = null)
+{
     const missing = [];
     for (const actor of actors) {
         const alias = actor.github_id ? null : registry.online_signing.aliases.find(item =>
@@ -311,15 +391,10 @@ function evaluate_coverage(pr, actors, registry, receipts)
             missing.push({ login: null, reason: "An unlinked commit author needs GitHub email association or a verified identity mapping." });
             continue;
         }
-        const direct = active.some(receipt => receipt.github_id === id &&
-            (receipt.kind === "individual" || (receipt.kind === "corporate" && company_usable(receipt, id))));
-        const company = active.some(receipt => ["corporate", "authorization"].includes(receipt.kind) &&
-            company_usable(receipt, id) &&
-            receipt.authorized_authors.some(author => author.github_id === id) &&
-            active.some(signer => signer.kind === "corporate" && signer.github_id === receipt.github_id &&
-                signer.company === receipt.company && company_usable(signer, id) &&
-                Date.parse(signer.created_at) <= Date.parse(receipt.created_at)));
-        if (!direct && !company) {
+        const local = receipt_covers(id, registry, receipts);
+        const reusable = shared && receipt_covers(id, shared.registry,
+            shared.receipts.filter(receipt => receipt.agreement_id?.endsWith(SHARED_VERSION)));
+        if (!local && !reusable) {
             missing.push({ github_id: id, login: actor.login || alias?.login || null,
                 reason: "This contributor needs an individual assent or an applicable company authorisation." });
         }
@@ -382,7 +457,7 @@ async function review_material(api, repository, pr, registry, receipts)
     return false;
 }
 
-function signing_prompt(pr, outcome, material_ok)
+function signing_prompt(pr, outcome, material_ok, shared = null)
 {
     const root = "https://github.com/Varinomics/vnm_terminal_surface/blob/master/docs/contributions/";
     const who = outcome.missing.map(item => item.login ? `@${item.login}` : "an unlinked author").join(", ") ||
@@ -392,13 +467,18 @@ function signing_prompt(pr, outcome, material_ok)
         body += "A declared author or provenance record could not be verified. Correct the PR declaration and check the workflow details.\n\n";
     }
     if (!outcome.coverage_ok) {
-        body += `CLA ${VERSION} is needed for ${who}. Sign once in this repository by posting:\n\n` +
-            "```text\n/cla agree individual v1.1\n```\n\n" +
-            `Read the [individual agreement](${root}individual-cla-v1.1.md) and ` +
+        const version = shared ? SHARED_VERSION : VERSION;
+        const place = shared
+            ? `[shared signing pull request](https://github.com/${SHARED_SCOPE.repository}/pull/` +
+                `${shared.registry.shared_signing.signing_pull_request}) for all adopting Projects`
+            : "this repository";
+        body += `CLA ${version} is needed for ${who}. Read the agreement and sign once in ${place} by posting:\n\n` +
+            `\`\`\`text\n/cla agree individual ${version}\n\`\`\`\n\n` +
+            `Read the [individual agreement](${root}individual-cla-${version}.md) and ` +
             `[signing privacy notice](${root}privacy.md) first.\n\n` +
             "If you have authority to bind a company owning the work, use:\n\n" +
-            '```text\n/cla agree corporate v1.1 {"company":"Exact legal entity","role":"Signing authority"}\n```\n\n' +
-            `Read the [corporate agreement](${root}corporate-cla-v1.1.md). ` +
+            `\`\`\`text\n/cla agree corporate ${version} {"company":"Exact legal entity","role":"Signing authority"}\n\`\`\`\n\n` +
+            `Read the [corporate agreement](${root}corporate-cla-${version}.md). ` +
             'Add optional `"authors":["@alice","@bob"]` to authorise other company contributors. ' +
             "Each actual signer or authorised contributor must be covered; one person cannot sign another person's rights.\n\n";
         if (outcome.missing.some(item => !item.github_id)) {
@@ -438,6 +518,16 @@ function require_retained_records(previous, proposed)
         require_value(proposed.agreements.some(item => canonical_json(item) === canonical_json(agreement)),
             "Retain every published agreement version and digest.");
     }
+    if (previous.shared_signing) {
+        require_value(proposed.shared_signing &&
+            previous.shared_signing.role === proposed.shared_signing.role,
+            "Preserve the adopted shared signing source and its correction boundary.");
+        for (const adopter of previous.shared_signing.adopters || []) {
+            require_value(proposed.shared_signing.adopters.some(item =>
+                canonical_json(item) === canonical_json(adopter)),
+                "Retain every adopter identity and ruleset so shared corrections fence all consumers.");
+        }
+    }
     if (!previous.online_signing) {
         require_value(["individuals", "corporations", "corporate_authorizations", "exceptions", "material_reviews"]
             .every(group => Array.isArray(previous[group]) && previous[group].length === 0),
@@ -459,8 +549,9 @@ function require_retained_records(previous, proposed)
 }
 
 module.exports = {
-    VERSION, AGREEMENT_PATHS, require_value, sha256, text_digest, email_digest, valid_id, valid_hash,
+    VERSION, SHARED_VERSION, SHARED_SCOPE, AGREEMENT_PATHS,
+    require_value, sha256, text_digest, email_digest, valid_id, valid_hash,
     timestamp, status_contexts, validate_registry, empty_registry, upgrade_empty_registry,
     parse_command, capture_receipt, validate_receipt, evaluate_coverage, review_material,
-    signing_prompt, require_retained_records, canonical_json
+    signing_prompt, require_retained_records, canonical_json, shared_status_context
 };

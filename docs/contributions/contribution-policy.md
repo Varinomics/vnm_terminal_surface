@@ -1,16 +1,21 @@
 # Contribution policy
 
-Policy version: **1.1**, published **2026-11-06**.
+Policy version: **1.2**, published **2026-12-10**.
 
-This policy applies to Varinomics GPL repositories that adopt it in their
-`CONTRIBUTING.md`. Contributors retain ownership while granting Varinomics the
+This policy applies to Varinomics repositories that adopt it in their
+`CONTRIBUTING.md`. Shared signing is enabled explicitly in the controlled
+contribution records. Contributors retain ownership while granting Varinomics the
 rights needed to distribute and sublicense their Contributions under GPL and
 alternative terms, including proprietary terms and downstream sublicensing.
-The policy does not change a repository's published GPL licence or rights
+The policy does not change a repository's published licence or rights
 already granted to its recipients.
 
-CLA acceptance is reused per repository and agreement version; it is not
-required for every push. The repository owner, **imakris**, may make ordinary
+Version 1.2 acceptance is reused across all adopting Projects in the same
+contributing capacity. It is not required for every repository, pull request
+or push. Published version 1.1 receipts remain valid within their original
+repository scope; they are never relabelled as wider acceptance.
+
+The repository owner, **imakris**, may make ordinary
 direct maintenance pushes without signing a CLA. That access creates no
 acceptance receipt and supplies no rights in another person's material.
 Contributor pull requests still use the automated coverage checks, and
@@ -19,23 +24,28 @@ external authorship and imported-material obligations remain applicable.
 ## Accept online when the CLA bot asks
 
 Open your pull request normally. If the relevant agreement is not already
-recorded for your GitHub account, the bot links its exact text and shows the
-acceptance command. Read it and reply from your own account. The bot records
-your acceptance and updates the required CLA check automatically. There is
-no emailed form, document upload or routine manual registration.
+recorded for your GitHub account, the bot links its exact text and the shared
+signing pull request in `Varinomics/vnm_terminal_surface`. Read it and reply
+there from your own account. An authenticated acceptance in another Surface
+pull request has the same scope; the link makes the signing location easy to
+find. The bot retains your acceptance once. Every adopting repository reuses
+it on its next contribution check. An already
+pending check can be rerun through its existing Contribution coverage workflow;
+posting another acceptance is unnecessary. No emailed form, document upload
+or routine manual registration is needed.
 
 For individual acceptance reply:
 
 ```text
-/cla agree individual v1.1
+/cla agree individual v1.2
 ```
 
 Choose the capacity that matches the rights in the work:
 
-- **Individual:** accept the [individual CLA v1.1](individual-cla-v1.1.md) for
+- **Individual:** accept the [individual CLA v1.2](individual-cla-v1.2.md) for
   original work whose necessary rights you control.
 - **Company or other Entity:** use the
-  [corporate CLA v1.1](corporate-cla-v1.1.md), name the Entity and expressly
+  [corporate CLA v1.2](corporate-cla-v1.2.md), name the Entity and expressly
   confirm authority to bind it. This one acceptance grants your own and the
   Entity's relevant rights; a second individual signature is not required.
   If you cannot bind the Entity, its authorised representative can use the
@@ -45,7 +55,7 @@ Choose the capacity that matches the rights in the work:
 For corporate acceptance use your actual legal entity and authority details:
 
 ```text
-/cla agree corporate v1.1 {"company":"Exact legal entity","role":"Position or signing authority"}
+/cla agree corporate v1.2 {"company":"Exact legal entity","role":"Position or signing authority"}
 ```
 
 An authorised representative can include an `authors` list or use the
@@ -53,12 +63,12 @@ additional-author command described in the corporate agreement. An ordinary
 signer contributing only their own work needs no roster.
 
 Acceptance grants the relevant rights you actually control in your original
-Contributions intentionally submitted to this repository before or after
-acceptance. The grant begins on actual acceptance, not an invented earlier
-signature. It does not sign for a
-different repository or a new employer. Future pull requests reuse the
-record automatically unless a new agreement version or capacity is needed.
-Use a new appropriate acceptance when the rights holder changes.
+Contributions intentionally submitted to any adopting Project before or after
+acceptance. The grant begins on actual acceptance, or a repository's later
+adoption, not an invented earlier signature. Future Projects and pull requests
+reuse that record in the covered capacity. A different employer or rights
+holder needs an appropriate acceptance for that capacity. One version does
+not silently amend a version you previously accepted.
 
 Every relevant author must be covered, including commit authors, co-authors
 and contributors whose work arrived through patches or squashes. Identify
@@ -98,9 +108,10 @@ review or a guarantee about undisclosed authorship or authority.
 
 ## Versions, disputes and exceptions
 
-Published agreement versions remain immutable. The retained 1.0 documents do
-not change, and acceptance of 1.1 is recorded against its own text. A new
-version does not rewrite an earlier acceptance. An existing file or historic
+Published agreement versions remain immutable. The retained 1.0 and 1.1
+documents do not change. Version 1.2 has its own explicit cross-project scope,
+identifier, accepted text and receipt. A new version does not rewrite an
+earlier acceptance. An existing file or historic
 commit is not cleared for alternative licensing merely because this policy
 exists; other owners' rights still need their own established basis.
 
