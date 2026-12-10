@@ -156,6 +156,17 @@ jobs:
             cmake --build build --config %CMAKE_BUILD_TYPE% --parallel 4
           )
 
+      - name: Run browser bridge test
+        if: env.VNM_TEST_SCOPE == 'all'
+        working-directory: build
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: cmd
+        run: |
+          call "%VNM_VCVARSALL_PATH%" x64 -vcvars_ver=14.51
+          if errorlevel 1 exit /b %ERRORLEVEL%
+          ctest --output-on-failure --no-tests=error -C %CMAKE_BUILD_TYPE% -R "^vnm_terminal_browser_native_bridge$"
+
       - name: Export native ConPTY test runtime
         if: env.VNM_TEST_SCOPE == 'all'
         shell: cmd
@@ -233,7 +244,7 @@ jobs:
           if /I "%VNM_TEST_SCOPE%"=="atlas-report-d3d11" (
             ctest --output-on-failure --no-tests=error -C %CMAKE_BUILD_TYPE% -R "^vnm_terminal_qsg_atlas_report_d3d11$"
           ) else (
-            ctest --output-on-failure -C %CMAKE_BUILD_TYPE% -E "^(vnm_terminal_compat_smoke|vnm_terminal_windows_conpty_store_powershell)$"
+            ctest --output-on-failure -C %CMAKE_BUILD_TYPE% -E "^(vnm_terminal_compat_smoke|vnm_terminal_windows_conpty_store_powershell|vnm_terminal_browser_native_bridge)$"
           )
 
       # The package fixture builds a real LCD-only provider and a separate

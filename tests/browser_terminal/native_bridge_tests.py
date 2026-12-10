@@ -17,6 +17,15 @@ import unittest
 from aiohttp import ClientSession, WSServerHandshakeError, web
 
 
+def write_output(data):
+    remaining = memoryview(data)
+    while remaining:
+        written = os.write(1, remaining)
+        if written <= 0:
+            raise OSError("Child output write made no progress")
+        remaining = remaining[written:]
+
+
 if sys.argv[1:2] == ["--child"]:
     mode, marker, argument = sys.argv[2:5]
     child_record = {"pid": os.getpid(), "argument": argument, "cwd": str(Path.cwd())}
@@ -29,16 +38,16 @@ if sys.argv[1:2] == ["--child"]:
 
         child_record["initial_size"] = terminal_size()
     Path(marker).write_text(json.dumps(child_record))
-    os.write(1, b"BRIDGE_CHILD_READY\r\n")
+    write_output(b"BRIDGE_CHILD_READY\r\n")
     if mode in ("burst", "reply_tail"):
         sys.stdin.buffer.readline()
         if sys.platform == "linux":
             child_record["final_size"] = terminal_size()
             Path(marker).write_text(json.dumps(child_record))
         if mode == "reply_tail":
-            os.write(1, b"\x1b[6n" + b"x" * 40_000 + b"\r\nBRIDGE_EXIT_TAIL_FINAL\r\n")
+            write_output(b"\x1b[6n" + b"x" * 40_000 + b"\r\nBRIDGE_EXIT_TAIL_FINAL\r\n")
         else:
-            os.write(1, b"x" * 100_000 + b"\r\nBRIDGE_FINAL_OUTPUT\r\n")
+            write_output(b"x" * 100_000 + b"\r\nBRIDGE_FINAL_OUTPUT\r\n")
     else:
         sys.stdin.buffer.read()
     sys.exit(0)
