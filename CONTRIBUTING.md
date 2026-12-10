@@ -1,13 +1,15 @@
 # Contributing
 
-Open your pull request normally. The CLA bot links the agreement and shows
-how to accept it with a comment from your own GitHub account. Acceptance is
-recorded automatically and reused for future pull requests to this repository
-under that agreement version and capacity. No emailed form or upload is needed.
+Open your pull request normally. The CLA bot reuses any applicable acceptance
+and links the shared signing thread when wider coverage is needed. Read the
+agreement and accept it once from your own GitHub account. Version 1.2 covers
+all adopting Varinomics Projects in the same contributing capacity, including
+future adopters. No emailed form, upload or repeated per-repository signature
+is needed. Existing version 1.1 receipts keep their original repository scope.
 
-Choose the [individual CLA v1.1](docs/contributions/individual-cla-v1.1.md) for
+Choose the [individual CLA v1.2](docs/contributions/individual-cla-v1.2.md) for
 rights you control, or the
-[corporate CLA v1.1](docs/contributions/corporate-cla-v1.1.md) if you can bind
+[corporate CLA v1.2](docs/contributions/corporate-cla-v1.2.md) if you can bind
 the named company or other rights holder. Corporate acceptance covers your
 own and the Entity's relevant rights without a second individual signature.
 An authorised representative can use the online procedure for other authors
