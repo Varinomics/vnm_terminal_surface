@@ -113,7 +113,7 @@ function(vnm_terminal_validate_qt_posture)
         endif()
     endif()
 
-    foreach(target IN LISTS allowed_qt_targets)
+    foreach(target IN LISTS posture_DIRECT_TARGETS)
         if(NOT TARGET ${target})
             message(FATAL_ERROR "Required Qt target ${target} is missing")
         endif()

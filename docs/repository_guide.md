@@ -38,6 +38,13 @@ benchmarks.
 
 ## Build Options
 
+Source consumers that need only native PTY/ConPTY process hosting can add the
+`backend` subdirectory and link `vnm_terminal_surface::native_backend`. This
+entry point requires Qt Core and native platform/threading support; it does not
+configure the renderer, Qt Quick, fonts or MSDF. The full surface consumes the
+same backend target. Windows consumers retain `vnm_terminal_deploy_conpty()`
+for the executable's runtime payload.
+
 The project requires CMake 3.25 or newer, C++20, and Qt 6.12 Core, Gui, and
 Quick.
 
@@ -102,6 +109,8 @@ native backend reports an unavailable-backend error for process launch.
 
 The root CMake project builds:
 
+- `vnm_terminal_native_backend`, with alias `vnm_terminal_surface::native_backend`,
+  when the full surface is enabled; source consumers may also add `backend/` directly;
 - `vnm_terminal_surface_renderer`, the backend-free Qt Quick canvas renderer,
   with alias `vnm_terminal_surface::vnm_terminal_surface_renderer`;
 - `vnm_terminal_surface`, the static library, with alias

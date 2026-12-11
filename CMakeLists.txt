@@ -323,6 +323,7 @@ add_library(
 if(VNM_TERMINAL_SURFACE_BUILD_FULL)
 
 find_package(Threads REQUIRED)
+add_subdirectory(backend)
 
 add_library(vnm_terminal_surface STATIC
     include/vnm_terminal/backend_output_capture.h
@@ -376,14 +377,12 @@ add_library(vnm_terminal_surface STATIC
     include/vnm_terminal/windows_terminal_lifecycle.h
     include/vnm_terminal/keyboard_modifiers.h
     include/vnm_terminal/vnm_terminal_surface.h
-    src/native_backend_cleanup_owner.h
     src/backend_output_capture.cpp
     src/diagnostics/metric_descriptor.h
     src/diagnostics/atlas_metric_descriptors.h
     src/diagnostics/metrics_json.cpp
-    src/diagnostics/diagnostic_sink.cpp
     src/diagnostics/profile_text.cpp
-    src/interaction_trace.cpp
+    src/interaction_trace_key.cpp
     src/terminal_history_ring.cpp
     src/terminal_history_row_record_codec.cpp
     src/terminal_input_encoder.cpp
@@ -398,7 +397,6 @@ add_library(vnm_terminal_surface STATIC
     src/terminal_screen_model.cpp
     src/terminal_screen_model_snapshot.cpp
     src/terminal_search.cpp
-    src/native_backend_io_core.cpp
     src/selection_contract.cpp
     src/session_contract.cpp
     src/viewport_contract.cpp
@@ -417,10 +415,6 @@ else()
 endif()
 
 if(WIN32)
-    target_sources(vnm_terminal_surface PRIVATE
-        src/windows_conpty_backend.cpp
-    )
-    include(cmake/vnm_terminal_conpty_dependency.cmake)
     target_compile_definitions(vnm_terminal_surface PRIVATE
         _WIN32_WINNT=0x0A00
         WINVER=0x0A00)
@@ -434,17 +428,6 @@ if(WIN32)
     )
 endif()
 
-if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
-    target_sources(vnm_terminal_surface PRIVATE
-        src/posix_pty_backend.cpp
-        src/posix_terminal_process_owner.cpp
-        src/posix_terminal_process_owner.h
-    )
-endif()
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_sources(vnm_terminal_surface PRIVATE src/linux_terminal_foreground_custody.h)
-endif()
-
 target_include_directories(vnm_terminal_surface PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
@@ -456,6 +439,7 @@ target_link_libraries(vnm_terminal_surface PUBLIC
 )
 
 target_link_libraries(vnm_terminal_surface PRIVATE
+    vnm_terminal_surface::native_backend
     Threads::Threads
     Qt6::GuiPrivate
     Qt6::QuickPrivate
@@ -511,16 +495,6 @@ if(VNM_TERMINAL_SURFACE_BUILD_FULL AND VNM_TERMINAL_SANITIZE_ADDRESS)
     endif()
 endif()
 
-if(VNM_TERMINAL_SURFACE_BUILD_FULL AND
-    CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
-    find_library(VNM_TERMINAL_PTY_UTIL_LIBRARY util)
-    if(VNM_TERMINAL_PTY_UTIL_LIBRARY)
-        target_link_libraries(vnm_terminal_surface PRIVATE
-            ${VNM_TERMINAL_PTY_UTIL_LIBRARY}
-        )
-    endif()
-endif()
-
 if(VNM_TERMINAL_SURFACE_BUILD_FULL)
     cmake_language(DEFER CALL vnm_terminal_validate_qt_link_interface vnm_terminal_surface)
     add_library(vnm_terminal_surface::vnm_terminal_surface ALIAS vnm_terminal_surface)
@@ -542,6 +516,7 @@ set(vnm_terminal_surface_install_targets
 )
 if(VNM_TERMINAL_SURFACE_BUILD_FULL)
     list(APPEND vnm_terminal_surface_install_targets
+        vnm_terminal_native_backend
         vnm_terminal_surface
     )
 endif()
@@ -727,6 +702,9 @@ endif()
 
 if(vnm_terminal_surface_testing_enabled)
     target_compile_definitions(vnm_terminal_surface PRIVATE
+        VNM_TERMINAL_CAPTURE_TEST_HOOKS=1
+    )
+    target_compile_definitions(vnm_terminal_native_backend PRIVATE
         VNM_TERMINAL_CAPTURE_TEST_HOOKS=1
     )
     add_subdirectory(tests)

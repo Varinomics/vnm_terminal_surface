@@ -1,6 +1,5 @@
 #include "native_backend_io_core.h"
 
-#include "vnm_terminal/internal/session_contract.h"
 #include <QDir>
 #include <QProcessEnvironment>
 #include <algorithm>

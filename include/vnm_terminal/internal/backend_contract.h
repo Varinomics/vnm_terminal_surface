@@ -86,6 +86,9 @@ struct Terminal_termination_policy
     std::chrono::milliseconds              kill_interval     = std::chrono::milliseconds(500);
 };
 
+constexpr std::size_t k_terminal_default_output_queue_high_water_bytes =  64U * 1024U;
+constexpr std::size_t k_terminal_default_output_queue_hard_limit_bytes = 256U * 1024U;
+
 /**
  * Session output queue limits supplied to native backends at process start.
  *
