@@ -79,14 +79,19 @@ bool terminal_canvas_color_scheme_available(const Terminal_canvas_frame& frame)
         style_color_references_available(frame.styles, frame.color_references);
 }
 
+bool terminal_canvas_color_scheme_override_available(const Terminal_canvas_frame& frame)
+{
+    return terminal_canvas_color_scheme_available(frame) &&
+        (!has_available_coverage(frame) || style_color_references_available(
+            frame.row_coverage->styles, frame.row_coverage->color_references));
+}
+
 bool apply_terminal_canvas_color_scheme(
     Terminal_canvas_frame& frame,
     QStringView scheme_name)
 {
     const auto* scheme = internal::find_color_scheme(scheme_name);
-    if (!scheme || !terminal_canvas_color_scheme_available(frame) ||
-        (has_available_coverage(frame) && !style_color_references_available(
-            frame.row_coverage->styles, frame.row_coverage->color_references)))
+    if (!scheme || !terminal_canvas_color_scheme_override_available(frame))
     {
         return false;
     }

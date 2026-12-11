@@ -107,7 +107,8 @@ bool test_projected_coverage_colors_and_optional_selector_admission()
     presentation.visible_rows = 3;
 
     auto themed = std::make_shared<terminal::Terminal_canvas_frame>(*original);
-    ok &= check(terminal::apply_terminal_canvas_color_scheme(*themed, QStringLiteral("Vintage")),
+    ok &= check(terminal::terminal_canvas_color_scheme_override_available(*themed) &&
+            terminal::apply_terminal_canvas_color_scheme(*themed, QStringLiteral("Vintage")),
         "a selected scheme applies to both native and coverage rows");
     VNM_TerminalCanvas canvas;
     canvas.set_presentation_rows(3);
@@ -144,6 +145,7 @@ bool test_projected_coverage_colors_and_optional_selector_admission()
             legacy->row_coverage->color_references.reset();
         }
         ok &= check(terminal::terminal_canvas_color_scheme_available(*legacy) &&
+                !terminal::terminal_canvas_color_scheme_override_available(*legacy) &&
                 !terminal::apply_terminal_canvas_color_scheme(*legacy, QStringLiteral("Vintage")) &&
                 legacy->styles == original->styles && legacy->row_coverage->styles == original->row_coverage->styles,
             "optional unavailable selectors skip recoloring atomically without invalidating native colors");

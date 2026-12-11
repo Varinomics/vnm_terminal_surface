@@ -12,6 +12,9 @@ QStringList terminal_canvas_color_scheme_names();
 QString terminal_canvas_default_color_scheme_name();
 QVariantMap terminal_color_scheme_preview(QStringView scheme_name);
 bool terminal_canvas_color_scheme_available(const Terminal_canvas_frame& frame);
+// Every displayed style table must retain its source color references before
+// a local palette can override the owner's colors.
+bool terminal_canvas_color_scheme_override_available(const Terminal_canvas_frame& frame);
 
 // Resolves source color references through a local scheme without changing
 // explicit RGB colors or applying presentation attributes a second time.
