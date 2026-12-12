@@ -15769,6 +15769,46 @@ bool test_worker_thread_callback_is_delivered()
     return ok;
 }
 
+bool test_deferred_ingress_notifies_while_owner_is_writing()
+{
+    bool ok = true;
+    std::uint64_t notified_epoch = 0U;
+    term::Terminal_session_config config;
+    config.backend_event_epoch_notifier = [&notified_epoch](std::uint64_t epoch, bool) {
+        notified_epoch = epoch;
+    };
+
+    std::unique_ptr<term::Terminal_session> session;
+    Scripted_backend* backend = make_session(session, config);
+    ok &= check(session->start(valid_launch_config()).code == term::Terminal_session_result_code::ACCEPTED,
+        "deferred worker session starts");
+
+    // Below high water the reader can return while the owner holds the
+    // session lock. The input frontier still keeps the echo behind the write.
+    auto callback_returned = std::make_shared<std::atomic_bool>(false);
+    backend->after_outputs_during_write = [&] {
+        backend->emit_output_from_worker_after_delay(QByteArrayLiteral("echo"), callback_returned);
+        ok &= check(wait_for_worker_callback(callback_returned),
+            "deferred epoch notification completes during the write");
+    };
+    const auto frontier = session->backend_callback_enqueue_epoch();
+    const auto result   = session->write_user_bytes(QByteArrayLiteral("echo"));
+    if (backend->callback_worker.joinable()) {
+        backend->callback_worker.join();
+    }
+    ok &= check(
+        result.code == term::Terminal_session_result_code::ACCEPTED &&
+        notified_epoch > frontier                                   &&
+        notified_epoch == session->backend_callback_enqueue_epoch() &&
+        session->backend_callback_processed_epoch() == frontier,
+        "the owner finishes the write with the notified echo still queued");
+    session->process_backend_callback_events();
+    ok &= check(session->backend_callback_processed_epoch() == notified_epoch &&
+            session->output_chunks() == std::vector<QByteArray>{QByteArrayLiteral("echo")},
+        "the next drain commits the echo once");
+    return ok;
+}
+
 bool test_deferred_callback_ingress_merges_adjacent_output()
 {
     bool ok = true;
@@ -23981,6 +24021,7 @@ int main(int argc, char** argv)
     ok &= test_reentrant_paste_waits_for_its_own_mode_frontier();
     ok &= test_destructor_ignores_late_backend_callbacks();
     ok &= test_worker_thread_callback_is_delivered();
+    ok &= test_deferred_ingress_notifies_while_owner_is_writing();
     ok &= test_deferred_callback_ingress_merges_adjacent_output();
     ok &= test_budgeted_backend_callback_drain_yields_inside_coalesced_output();
     ok &= test_budgeted_backend_callback_drain_resumes_sixel_work();

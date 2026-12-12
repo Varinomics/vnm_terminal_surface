@@ -3367,19 +3367,6 @@ Terminal_viewport_scroll_result Terminal_session::scroll_canvas_presentation_lin
     return {Terminal_viewport_scroll_action::VIEWPORT_MOVED, after - before};
 }
 
-// The controller bounds the presented offset by the primary screen's current
-// mapping. While the alternate screen is active the primary keeps its mapping
-// until it is active again.
-void Terminal_session::refresh_viewport_presentation()
-{
-    if (m_screen_model.has_value() &&
-        m_screen_model->active_buffer_id() == Terminal_buffer_id::PRIMARY)
-    {
-        m_viewport_controller.set_presentation(m_screen_model->presentation_mapping());
-        m_canvas_viewport_controller.set_presentation(m_screen_model->presentation_mapping());
-    }
-}
-
 void Terminal_session::set_scrollback_limit(int limit)
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
@@ -3918,8 +3905,8 @@ std::size_t Terminal_session::pending_backend_callback_event_count() const
 
 std::uint64_t Terminal_session::backend_callback_enqueue_epoch() const
 {
-    std::lock_guard<std::recursive_mutex> lock(m_mutex);
-
+    // The ingress queue protects its own epoch. A reader waking the owner
+    // must not wait for the owner to finish applying earlier output.
     return m_callback_lifetime->last_enqueued_backend_callback_epoch();
 }
 
@@ -8164,13 +8151,13 @@ Terminal_session::reject_unsettled_input_frontier()
             QStringLiteral("input callback frontier is unsettled")));
 }
 
-void Terminal_session::record_processed_command(Terminal_session_command command)
+void Terminal_session::record_processed_command(const Terminal_session_command& command)
 {
     if (m_config.trace_command_limit == 0U) {
         return;
     }
 
-    push_bounded(m_processed_commands, std::move(command), m_config.trace_command_limit);
+    push_bounded(m_processed_commands, command, m_config.trace_command_limit);
 }
 
 void Terminal_session::record_notification(Terminal_session_notification notification)
@@ -8999,7 +8986,13 @@ void Terminal_session::sync_viewport_from_model_result(
             m_screen_model->active_buffer_id());
     m_viewport_controller.set_scrollback_rows(result.scrollback_rows);
     m_canvas_viewport_controller.set_scrollback_rows(result.scrollback_rows);
-    refresh_viewport_presentation();
+    // Both views share the same content end. On return from the alternate
+    // screen set_presentation updates the saved primary before it is restored.
+    if (m_screen_model->active_buffer_id() == Terminal_buffer_id::PRIMARY) {
+        const auto presentation = m_screen_model->presentation_mapping();
+        m_viewport_controller.set_presentation(presentation);
+        m_canvas_viewport_controller.set_presentation(presentation);
+    }
     if (!m_selection.has_selection())                   { m_selection_buffer_id = active_buffer;          }
     if (active_buffer == Terminal_buffer_id::ALTERNATE) {
         if (detached_viewport_anchor.has_value()) {
@@ -9019,7 +9012,6 @@ void Terminal_session::sync_viewport_from_model_result(
             m_viewport_controller.state().active_buffer == Terminal_buffer_id::ALTERNATE;
         m_viewport_controller.leave_alternate_screen();
         m_canvas_viewport_controller.leave_alternate_screen();
-        refresh_viewport_presentation();
         if (detached_viewport_anchor.has_value()) {
             resolve_live_primary_detached_viewport_anchor(*detached_viewport_anchor);
         }

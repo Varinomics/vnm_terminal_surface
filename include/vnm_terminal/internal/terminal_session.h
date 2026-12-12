@@ -672,8 +672,7 @@ private:
         }
     }
 
-    void record_processed_command(
-        Terminal_session_command   command);
+    void record_processed_command(const Terminal_session_command& command);
 
     void record_notification(
         Terminal_session_notification          notification);
@@ -876,7 +875,6 @@ private:
     void handle_bell_request(
         std::uint64_t              sequence);
 
-    void refresh_viewport_presentation();
     void finish_model_setting_change(
         const Terminal_screen_model_result& model_result,
         const std::optional<Live_primary_viewport_anchor>& detached_viewport_anchor,
