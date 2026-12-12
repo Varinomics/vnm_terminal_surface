@@ -346,9 +346,21 @@ The script can also be run directly with built
 `vnm_terminal_surface_stress_benchmark` executables. `-Mode smoke` is the
 small local/CI structural lane; `-Mode evidence` runs the repeated matrix for a
 decision artifact. Both modes emit `vnm_terminal_benchmark_evidence_run`
-schema version 2 with `metric_summaries`, MAD outlier reporting, and no removed
-samples. Pass/fail means structural execution, schema, queue-contract,
-dirty-row, and matrix coverage only; it is not a performance verdict.
+schema version 2. Each stage's version 2 summary keys `metric_summaries` by
+`recipe_id`, then metric name. Percentiles summarize repeated trial metrics
+for one recipe. For instance, the p95 of trial medians describes variation
+across trials. Use the raw files for individual input timings. The runner
+reports MAD outliers and retains every sample. Compare `case_records` across
+matched runs by `recipe_id` and `repeat_index`. Pass/fail covers execution,
+schema, queue-contract, dirty-row and matrix checks only.
+
+Surface stress measures elapsed time through model ingest, snapshot and
+CPU-side frame construction, including time spent descheduled. It excludes
+scene graph rendering and presentation. Its default `atlas` mode retains the
+renderer's five state-layer descriptors and skips row and content-layer
+descriptors. Use `--build-descriptors` for the structural probe. Each mode has
+a distinct recipe ID. The 873-column endpoint of the column sweep shares
+the eight-dirty-row, stride-seven case in `dirty_row_scale`.
 
 The benchmark supports `--list-scenarios`, repeated `--scenario <name>`,
 `--iterations`, `--warmup`, `--grid`, `--window-size`, sparse

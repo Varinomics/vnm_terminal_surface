@@ -346,6 +346,28 @@ function Get-NumericSummary {
     }
 }
 
+function Get-RecipeSummaries {
+    param(
+        [object[]] $Records,
+        [string[]] $Metrics
+    )
+
+    $summaries = [ordered]@{}
+    foreach ($recipe in ($Records | Group-Object -Property { $_["recipe_id"] })) {
+        $repeats = @($recipe.Group | ForEach-Object { $_["repeat_index"] } | Sort-Object -Unique)
+        if ($recipe.Count -ne $RepeatCount -or $repeats.Count -ne $RepeatCount) {
+            Add-Failure "Expected one sample per repeat for recipe $($recipe.Name)"
+        }
+
+        $summary = [ordered]@{}
+        foreach ($metric in $Metrics) {
+            $summary[$metric] = Get-NumericSummary -Records $recipe.Group -MetricName $metric
+        }
+        $summaries[$recipe.Name] = $summary
+    }
+    return $summaries
+}
+
 function Test-NumericMetricValue {
     param([object] $Value)
 
@@ -397,6 +419,7 @@ function Add-InputEchoCaseRecords {
         $Records.Add([ordered]@{
             repeat_index = $RepeatIndex
             raw_json_path = $RawJsonPath
+            recipe_id = "budget_us_$($case.catchup_budget_us)_delay_us_$($case.echo_delay_us)"
             catchup_budget_us = [int] $case.catchup_budget_us
             echo_delay_us = [int] $case.echo_delay_us
             sample_count = [int] $case.sample_count
@@ -534,18 +557,15 @@ function Invoke-InputEchoEvidence {
 
     $abPairsPresent = $true
     foreach ($delay in $expectedDelays) {
-        $zeroCases = @($records | Where-Object {
-            $_["echo_delay_us"] -eq $delay -and $_["catchup_budget_us"] -eq 0
-        })
-        $nonzeroCases = @($records | Where-Object {
-            $_["echo_delay_us"] -eq $delay -and $_["catchup_budget_us"] -gt 0
-        })
-        if ($zeroCases.Count -eq 0 -or $nonzeroCases.Count -eq 0) {
-            $abPairsPresent = $false
+        foreach ($budget in $expectedBudgets) {
+            $cases = @($records | Where-Object {
+                $_["echo_delay_us"] -eq $delay -and $_["catchup_budget_us"] -eq $budget
+            })
+            if ($cases.Count -ne $RepeatCount) {
+                Add-Failure "Input echo case coverage mismatch for budget $budget and delay $delay"
+                $abPairsPresent = $false
+            }
         }
-    }
-    if (!$abPairsPresent) {
-        Add-Failure "Input echo evidence lacks zero-budget versus nonzero-budget A/B pairs"
     }
 
     foreach ($record in $records) {
@@ -604,16 +624,10 @@ function Invoke-InputEchoEvidence {
         "pending_callback_after_drain",
         "requeue_count"
     )
-    $summaries = [ordered]@{}
-    foreach ($metric in $metrics) {
-        $summaries[$metric] = Get-NumericSummary `
-            -Records @($records.ToArray()) `
-            -MetricName $metric
-    }
 
     return [ordered]@{
         schema = "vnm_terminal_input_echo_catchup_evidence_summary"
-        schema_version = 1
+        schema_version = 2
         raw_files = $rawFiles
         queue_contract_raw_files = $queueContractRawFiles
         repeat_count = $RepeatCount
@@ -633,7 +647,7 @@ function Invoke-InputEchoEvidence {
                 "queue-contract evidence proves sync-boundary callbacks publish, " +
                 "reach a fresh captured frame, and drain without pending callback carryover")
         }
-        metric_summaries = $summaries
+        metric_summaries = Get-RecipeSummaries -Records $records.ToArray() -Metrics $metrics
         case_records = $records
         queue_contract_records = $queueContractRecords
     }
@@ -683,7 +697,8 @@ function Get-SurfaceMatrix {
                     $pattern
             }
         }
-        foreach ($columns in @(160, 320, 873)) {
+        # The 873-column endpoint is already in dirty_row_scale at 8 rows and stride 7.
+        foreach ($columns in @(160, 320)) {
             $matrix += New-SurfaceCase `
                 "column_scale" `
                 235 `
@@ -731,6 +746,8 @@ function Invoke-SurfaceStressEvidence {
             $metrics = Read-KeyValueMetrics $stdout
             $requiredMetrics = @(
                     "scenario",
+                    "timing_endpoint",
+                    "frame_build_mode",
                     "recipe_id",
                     "workload_case",
                     "frames",
@@ -753,6 +770,8 @@ function Invoke-SurfaceStressEvidence {
                     "frame_dirty_rows",
                     "frame_full_dirty_rows",
                     "frame_cells_considered",
+                    "frame_row_descriptors_built",
+                    "frame_layer_descriptors_built",
                     "checksum")
             $missingRequiredMetric = $false
             foreach ($required in $requiredMetrics) {
@@ -785,6 +804,8 @@ function Invoke-SurfaceStressEvidence {
                 "frame_dirty_rows",
                 "frame_full_dirty_rows",
                 "frame_cells_considered",
+                "frame_row_descriptors_built",
+                "frame_layer_descriptors_built",
                 "checksum")
             $invalidNumericMetric = $false
             foreach ($metricName in $numericMetrics) {
@@ -807,7 +828,13 @@ function Invoke-SurfaceStressEvidence {
                 Add-Failure "Surface stress scenario mismatch for $caseId repeat ${repeat}: $($metrics["scenario"])"
                 $metadataMismatch = $true
             }
-            if ([string] $metrics["recipe_id"] -ne $expectedWorkloadCase) {
+            if ($metrics["timing_endpoint"] -ne "cpu_frame_build_complete" -or
+                $metrics["frame_build_mode"] -ne "atlas")
+            {
+                Add-Failure "Surface stress timing endpoint or frame mode mismatch for $caseId repeat $repeat"
+                $metadataMismatch = $true
+            }
+            if ([string] $metrics["recipe_id"] -ne "${expectedWorkloadCase}_frame_atlas") {
                 Add-Failure "Surface stress recipe_id mismatch for $caseId repeat ${repeat}: $($metrics["recipe_id"])"
                 $metadataMismatch = $true
             }
@@ -830,6 +857,8 @@ function Invoke-SurfaceStressEvidence {
                 dirty_row_seed = $DirtyRowSeed
                 graphics_every = 0
                 style_period = 8
+                frame_row_descriptors_built = 0
+                frame_layer_descriptors_built = $frames * 5  # State layers only.
             }
             foreach ($metricName in $expectedIntegerMetrics.Keys) {
                 $actualValue = [double] $metrics[$metricName]
@@ -851,6 +880,8 @@ function Invoke-SurfaceStressEvidence {
                 repeat_index = $repeat
                 case_id = $caseId
                 scenario = [string] $metrics["scenario"]
+                timing_endpoint = [string] $metrics["timing_endpoint"]
+                frame_build_mode = [string] $metrics["frame_build_mode"]
                 recipe_id = [string] $metrics["recipe_id"]
                 workload_case = [string] $metrics["workload_case"]
                 category = $case.category
@@ -891,16 +922,10 @@ function Invoke-SurfaceStressEvidence {
         "snapshot_dirty_rows_visible_per_frame",
         "frame_cells_considered"
     )
-    $summaries = [ordered]@{}
-    foreach ($metric in $metricsToSummarize) {
-        $summaries[$metric] = Get-NumericSummary `
-            -Records @($records.ToArray()) `
-            -MetricName $metric
-    }
 
     return [ordered]@{
         schema = "vnm_terminal_surface_stress_evidence_summary"
-        schema_version = 1
+        schema_version = 2
         repeat_count = $RepeatCount
         frames = $frames
         warmup_frames = $warmupFrames
@@ -911,7 +936,7 @@ function Invoke-SurfaceStressEvidence {
             performance_thresholds_encoded = $false
             pass_rule = "commands pass, required metrics are present, dirty-row validation in the executable passes, and every matrix case runs all repeats"
         }
-        metric_summaries = $summaries
+        metric_summaries = Get-RecipeSummaries -Records $records.ToArray() -Metrics $metricsToSummarize
         case_records = $records
     }
 }
@@ -939,6 +964,7 @@ $root = [ordered]@{
     stability_contract = [ordered]@{
         warmup_policy = "underlying benchmark warmups are discarded before measured samples"
         repeat_policy = "each repeat is a separate process invocation"
+        summary_policy = "percentiles describe trial metrics across repeats of a single recipe, not individual input events or frames"
         outlier_policy = "outliers are reported with MAD; no sample is removed by the runner"
         pass_fail_policy = "structural execution, schema, and matrix coverage only; no premature performance threshold"
         smoke_mode = "small case set for CI/local validation"

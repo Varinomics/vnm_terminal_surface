@@ -43,7 +43,8 @@ struct Benchmark_options
     int graphics_every   = 11;
     int style_period     = 8;
     Text_pattern text_pattern = Text_pattern::LEGACY_ASCII_BLOCK;
-    bool model_profile_stats_enabled  = false;
+    bool model_profile_stats_enabled = false;
+    bool build_descriptors           = false;
 };
 
 struct Benchmark_totals
@@ -194,6 +195,11 @@ Benchmark_options parse_options(int argc, char** argv)
         }
 
         const std::string argument = argv[index];
+        if (argument == "--build-descriptors") {
+            options.build_descriptors = true;
+            ++index;
+            continue;
+        }
         if (argument == "--model-profile-stats") {
             options.model_profile_stats_enabled = true;
             ++index;
@@ -231,6 +237,7 @@ Benchmark_options parse_options(int argc, char** argv)
                 << "  --graphics-every <n>         emit U+2588 every N cells, 0 disables\n"
                 << "  --style-period <n>           ANSI color variation period, 0 disables\n"
                 << "  --text-pattern <name>        ascii|block|box|cjk|mixed_non_ascii|emoji; default preserves old mixed ASCII+U+2588 via --graphics-every\n"
+                << "  --build-descriptors          probe row and content-layer descriptors disabled by the atlas renderer\n"
                 << "  --model-profile-stats        reset/enable model profile counters after warmup in profiling builds\n";
             std::exit(0);
         }
@@ -810,6 +817,9 @@ int main(int argc, char** argv)
 
     term::Terminal_screen_model model({grid_size, 0, 8});
     const term::Terminal_render_options render_options;
+    term::Terminal_render_frame_build_options frame_build_options;
+    frame_build_options.build_row_descriptors           = options.build_descriptors;
+    frame_build_options.build_content_layer_descriptors = options.build_descriptors;
 
     const term::terminal_cell_metrics_t metrics = benchmark_cell_metrics();
     const QSizeF logical_size(
@@ -870,7 +880,9 @@ int main(int argc, char** argv)
                 logical_size,
                 metrics,
                 render_options,
-                false);
+                false,
+                nullptr,
+                frame_build_options);
         const Clock::time_point frame_build_end = Clock::now();
         const Clock::time_point frame_end = Clock::now();
 
@@ -903,8 +915,12 @@ int main(int argc, char** argv)
 
     const double frames = static_cast<double>(options.frames);
     const QString workload_case = workload_case_id(options);
+    const char* frame_mode = options.build_descriptors ? "descriptors" : "atlas";
     std::cout << "scenario=surface_stress_model_snapshot_frame\n";
-    std::cout << "recipe_id=" << workload_case.toUtf8().constData() << '\n';
+    std::cout << "timing_endpoint=cpu_frame_build_complete\n";
+    std::cout << "frame_build_mode=" << frame_mode << '\n';
+    std::cout << "recipe_id=" << workload_case.toUtf8().constData()
+        << "_frame_" << frame_mode << '\n';
     std::cout << "workload_case=" << workload_case.toUtf8().constData() << '\n';
     print_metric("frames", static_cast<std::uint64_t>(options.frames));
     print_metric("warmup_frames", static_cast<std::uint64_t>(options.warmup_frames));
