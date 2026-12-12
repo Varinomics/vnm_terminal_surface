@@ -923,7 +923,6 @@ Terminal_screen_model_result Terminal_screen_model::ingest(
         Q_ASSERT(bytes.empty());
         clear_dirty();
         advance_sixel_placement(result.actions);
-        accumulate_pending_changes(resize_transition_publication);
         deferred = m_sixel_placement.has_value();
         if (deferred || m_modes.synchronized_output) {
             collect_synchronized_changes();
@@ -1020,9 +1019,6 @@ Terminal_screen_model_result Terminal_screen_model::ingest(
             if (m_pending_resize_transition.has_value()) {
                 emit_pending_resize_transition();
             }
-            else {
-                accumulate_pending_changes(resize_transition_publication);
-            }
             if (text_area_resize_request.has_value()) {
                 emit_text_area_resize_request(
                     *text_area_resize_request,
@@ -1056,7 +1052,6 @@ Terminal_screen_model_result Terminal_screen_model::ingest(
         }
         clear_dirty();
         finish_primary_repaint_recovery_candidate(false);
-        accumulate_pending_changes(resize_transition_publication);
         if (m_modes.synchronized_output) {
             collect_synchronized_changes();
         }
@@ -4016,13 +4011,10 @@ Terminal_screen_model::Primary_backing_buffer::retained_history_handle_at_index(
 
 Terminal_screen_model::retained_history_append_result_t
 Terminal_screen_model::Primary_backing_buffer::append_retained_history_record(
-    retained_row_record_t row)
+    Terminal_history_row_record history_record)
 {
     VNM_TERMINAL_PROFILE_SCOPE(
         "Terminal_screen_model::Primary_backing_buffer::append_retained_history_record");
-
-    Terminal_history_row_record history_record =
-        Terminal_screen_model::history_row_record_from_retained_record(std::move(row));
 
     terminal_history_row_record_identity_t identity;
     identity.epoch        = k_terminal_history_retained_identity_epoch;
@@ -4642,7 +4634,7 @@ void Terminal_screen_model::reflow_primary_rows(screen_buffer_state_t& state, in
             Terminal_screen_row row;
             row.cells.resize((std::size_t)columns);
             row.retained_line_provenance = origin;
-            rebase_retained_line_id_preserving_content(row, origin.source);
+            rebase_retained_line_id_preserving_content(row.retained_line_provenance, origin.source);
             return row;
         };
         const Terminal_retained_line_provenance first_origin = cell_origins.empty()
@@ -4787,12 +4779,13 @@ void Terminal_screen_model::resize_buffer_state(
         prefix_rows = std::max(0,
             std::min(content_rows, state.cursor.row + grid_size.rows) - grid_size.rows);
     }
-    for (int row = 0; row < prefix_rows; ++row) {
-        if (primary) {
+    if (primary) {
+        std::optional<terminal_hyperlink_identity_by_id_t> active_identity_keys;
+        for (int row = 0; row < prefix_rows; ++row) {
             append_scrollback_row(
                 state.rows[(std::size_t)row],
                 "resize-active-grid-prefix",
-                Terminal_retained_line_provenance_source::TERMINAL_STORAGE);
+                active_identity_keys);
         }
     }
     if (prefix_rows > 0) {
@@ -4935,17 +4928,11 @@ void Terminal_screen_model::replace_retained_line_id(
 // provenance disambiguation does not make its content never-written; only
 // fresh blank fill (replace_retained_line_id) resets the stamp.
 void Terminal_screen_model::rebase_retained_line_id_preserving_content(
-    Terminal_screen_row&                    row,
+    Terminal_retained_line_provenance&       provenance,
     Terminal_retained_line_provenance_source source)
 {
-    row.retained_line_provenance = {
-        .retained_line_id   = next_retained_line_id(),
-        .content_generation = row.retained_line_provenance.content_generation,
-        .source             = source,
-        .content_stamp_ms   = row.retained_line_provenance.content_stamp_ms,
-        .content_stamp_is_unambiguous =
-            row.retained_line_provenance.content_stamp_is_unambiguous,
-    };
+    provenance.retained_line_id = next_retained_line_id();
+    provenance.source           = source;
 }
 
 void Terminal_screen_model::replace_visible_retained_line_ids()
@@ -6825,37 +6812,7 @@ void Terminal_screen_model::insert_lines(int count)
     }
 
     set_cursor_position(m_cursor.row, active_left_margin());
-    break_soft_wrap_before(m_cursor.row);
-    mark_terminal_content_changed();
-    count = std::clamp(count, 1, m_scroll_bottom - m_cursor.row + 1);
-    if (active_left_margin() != 0 ||
-        active_right_margin() != m_config.grid_size.columns - 1)
-    {
-        const std::vector<Terminal_screen_row> before_rows(
-            active_grid_rows().begin() + m_cursor.row,
-            active_grid_rows().begin() + m_scroll_bottom + 1);
-        for (int row = m_cursor.row; row <= m_scroll_bottom; ++row) {
-            const int source = row - count;
-            replace_row_segment(
-                row,
-                source >= m_cursor.row
-                    ? &before_rows[static_cast<std::size_t>(source - m_cursor.row)]
-                    : nullptr);
-        }
-        break_soft_wrap_before(m_scroll_bottom + 1);
-        return;
-    }
-    std::move_backward(
-        active_grid_rows().begin() + m_cursor.row,
-        active_grid_rows().begin() + m_scroll_bottom - count + 1,
-        active_grid_rows().begin() + m_scroll_bottom + 1);
-
-    for (int row = m_cursor.row; row < m_cursor.row + count; ++row) {
-        replace_row_with_erased_retained_line(active_grid_rows()[static_cast<std::size_t>(row)]);
-    }
-
-    break_soft_wrap_before(m_scroll_bottom + 1);
-    mark_dirty_rows(m_cursor.row, m_scroll_bottom);
+    scroll_down_region(m_cursor.row, m_scroll_bottom, count, Row_insertion_order::TOP_FIRST);
 }
 
 void Terminal_screen_model::delete_lines(int count)
@@ -6868,36 +6825,8 @@ void Terminal_screen_model::delete_lines(int count)
     }
 
     set_cursor_position(m_cursor.row, active_left_margin());
-    break_soft_wrap_before(m_cursor.row);
-    mark_terminal_content_changed();
-    count = std::clamp(count, 1, m_scroll_bottom - m_cursor.row + 1);
     break_soft_wrap_before(m_scroll_bottom + 1);
-    if (active_left_margin() != 0 ||
-        active_right_margin() != m_config.grid_size.columns - 1)
-    {
-        const std::vector<Terminal_screen_row> before_rows(
-            active_grid_rows().begin() + m_cursor.row,
-            active_grid_rows().begin() + m_scroll_bottom + 1);
-        for (int row = m_cursor.row; row <= m_scroll_bottom; ++row) {
-            const int source = row + count;
-            replace_row_segment(
-                row,
-                source <= m_scroll_bottom
-                    ? &before_rows[static_cast<std::size_t>(source - m_cursor.row)]
-                    : nullptr);
-        }
-        return;
-    }
-    std::move(
-        active_grid_rows().begin() + m_cursor.row + count,
-        active_grid_rows().begin() + m_scroll_bottom + 1,
-        active_grid_rows().begin() + m_cursor.row);
-
-    for (int row = m_scroll_bottom - count + 1; row <= m_scroll_bottom; ++row) {
-        replace_row_with_erased_retained_line(active_grid_rows()[static_cast<std::size_t>(row)]);
-    }
-
-    mark_dirty_rows(m_cursor.row, m_scroll_bottom);
+    scroll_up_region(m_cursor.row, m_scroll_bottom, false, count);
 }
 
 terminal_grid_position_t Terminal_screen_model::cell_base_position(
@@ -7476,9 +7405,9 @@ void Terminal_screen_model::clear_all_tab_stops()
 std::optional<terminal_history_handle_t> Terminal_screen_model::append_scrollback_row(
     const Terminal_screen_row&               row,
     const char*                              append_path,
+    std::optional<terminal_hyperlink_identity_by_id_t>& active_identity_keys,
     Terminal_retained_line_provenance_source source,
-    const std::map<Terminal_hyperlink_id, QByteArray>* hyperlink_identity_keys,
-    const terminal_hyperlink_identity_by_id_t* active_hyperlink_identity_keys_by_id)
+    const terminal_hyperlink_identity_by_id_t* preserved_identity_keys)
 {
     std::optional<terminal_history_handle_t> appended_handle;
     History_growth_observation* history_observation =
@@ -7502,8 +7431,8 @@ std::optional<terminal_history_handle_t> Terminal_screen_model::append_scrollbac
                 seal_retained_row_record(
                     row,
                     source,
-                    hyperlink_identity_keys,
-                    active_hyperlink_identity_keys_by_id));
+                    preserved_identity_keys,
+                    active_identity_keys));
         }
         if (append.image_slice_dropped && interaction_trace_enabled()) {
             record_interaction_trace(
@@ -7765,51 +7694,42 @@ void Terminal_screen_model::scroll_up_region(
     break_soft_wrap_before(top);
     mark_terminal_content_changed();
     count = std::clamp(count, 1, bottom - top + 1);
-    std::optional<terminal_hyperlink_identity_by_id_t> active_identity_keys_by_id;
     if (append_scrollback) {
-        bool scrolled_rows_have_hyperlinks = false;
-        for (int row = top; row < top + count; ++row) {
-            for (const Cell& cell : active_grid_rows()[static_cast<std::size_t>(row)].cells) {
-                if (cell.hyperlink_id != k_no_terminal_hyperlink_id) {
-                    scrolled_rows_have_hyperlinks = true;
-                    break;
-                }
-            }
-            if (scrolled_rows_have_hyperlinks) {
-                break;
+        std::optional<terminal_hyperlink_identity_by_id_t> active_identity_keys;
+        int retired = 0;
+        try {
+            for (; retired < count; ++retired) {
+                append_scrollback_row(
+                    active_grid_rows()[(std::size_t)(top + retired)],
+                    "scroll-up-region",
+                    active_identity_keys);
             }
         }
-
-        if (scrolled_rows_have_hyperlinks) {
-            active_identity_keys_by_id = active_hyperlink_identity_keys_by_id();
+        catch (...) {
+            // Rows already committed to history must leave the live grid even
+            // if the next reservation fails.
+            if (retired > 0) {
+                move_rows_up(top, bottom, retired);
+            }
+            throw;
         }
     }
 
-    const terminal_hyperlink_identity_by_id_t* active_identity_keys =
-        active_identity_keys_by_id.has_value()
-            ? &*active_identity_keys_by_id
-            : nullptr;
-    for (int step = 0; step < count; ++step) {
-        if (append_scrollback) {
-            append_scrollback_row(
-                active_grid_rows()[static_cast<std::size_t>(top)],
-                "scroll-up-region",
-                Terminal_retained_line_provenance_source::TERMINAL_STORAGE,
-                nullptr,
-                active_identity_keys);
-        }
-
-        for (int row = top + 1; row <= bottom; ++row) {
-            active_grid_rows()[static_cast<std::size_t>(row - 1)] =
-                std::move(active_grid_rows()[static_cast<std::size_t>(row)]);
-        }
-        replace_row_with_erased_retained_line(active_grid_rows()[static_cast<std::size_t>(bottom)]);
-    }
-
+    move_rows_up(top, bottom, count);
     mark_dirty_rows(top, bottom);
 }
 
-void Terminal_screen_model::scroll_down_region(int top, int bottom, int count)
+void Terminal_screen_model::move_rows_up(int top, int bottom, int count)
+{
+    auto& rows = active_grid_rows();
+    std::move(rows.begin() + top + count, rows.begin() + bottom + 1, rows.begin() + top);
+    for (int row = bottom - count + 1; row <= bottom; ++row) {
+        replace_row_with_erased_retained_line(rows[(std::size_t)row]);
+    }
+}
+
+void Terminal_screen_model::scroll_down_region(
+    int top, int bottom, int count, Row_insertion_order order)
 {
     if (active_left_margin() != 0 ||
         active_right_margin() != m_config.grid_size.columns - 1)
@@ -7833,12 +7753,17 @@ void Terminal_screen_model::scroll_down_region(int top, int bottom, int count)
     break_soft_wrap_before(top);
     mark_terminal_content_changed();
     count = std::clamp(count, 1, bottom - top + 1);
-    for (int step = 0; step < count; ++step) {
-        for (int row = bottom - 1; row >= top; --row) {
-            active_grid_rows()[static_cast<std::size_t>(row + 1)] =
-                std::move(active_grid_rows()[static_cast<std::size_t>(row)]);
-        }
-        replace_row_with_erased_retained_line(active_grid_rows()[static_cast<std::size_t>(top)]);
+    auto& rows     = active_grid_rows();
+    const auto end = rows.begin() + bottom + 1;
+    std::move_backward(rows.begin() + top, end - count, end);
+
+    // IL allocates in display order. SD exposes a new top row on each
+    // step, so its first fresh identity ends up below the others.
+    for (int index = 0; index < count; ++index) {
+        const int row = order == Row_insertion_order::TOP_FIRST
+            ? top + index
+            : top + count - 1 - index;
+        replace_row_with_erased_retained_line(rows[(std::size_t)row]);
     }
 
     break_soft_wrap_before(bottom + 1);
@@ -8032,7 +7957,7 @@ void Terminal_screen_model::finish_primary_repaint_recovery_candidate(
                     retained_history_handle_from_provenance(
                         candidate.rows[static_cast<std::size_t>(row)].retained_line_provenance);
                 Terminal_screen_row& target = active_rows[static_cast<std::size_t>(row)];
-                rebase_retained_line_id_preserving_content(target);
+                rebase_retained_line_id_preserving_content(target.retained_line_provenance);
                 continuity.survivor_proofs.push_back({
                     old_handle,
                     {},
@@ -8121,7 +8046,7 @@ void Terminal_screen_model::finish_primary_repaint_recovery_candidate(
             }
         }
 
-        rebase_retained_line_id_preserving_content(target);
+        rebase_retained_line_id_preserving_content(target.retained_line_provenance);
         const std::uint64_t final_retained_line_id =
             target.retained_line_provenance.retained_line_id;
         if (proof_result == Terminal_selection_survivor_proof_result::EXACT) {
@@ -8188,7 +8113,7 @@ void Terminal_screen_model::cancel_primary_repaint_recovery_candidate(
                     m_primary_repaint_recovery_candidate.rows[
                         static_cast<std::size_t>(row)].retained_line_provenance);
             Terminal_screen_row& target = active_rows[static_cast<std::size_t>(row)];
-            rebase_retained_line_id_preserving_content(target);
+            rebase_retained_line_id_preserving_content(target.retained_line_provenance);
             continuity.survivor_proofs.push_back({
                 old_handle,
                 {},
@@ -8219,30 +8144,7 @@ void Terminal_screen_model::accept_primary_repaint_recovery_proposal(
     VNM_TERMINAL_PROFILE_SCOPE(
         "Terminal_screen_model::accept_primary_repaint_recovery_proposal");
 
-    std::optional<terminal_hyperlink_identity_by_id_t> active_identity_keys_by_id;
-    bool needs_active_identity_lookup = false;
-    for (const Terminal_screen_row& row : proposal.rows) {
-        for (const Cell& cell : row.cells) {
-            if (cell.hyperlink_id != k_no_terminal_hyperlink_id &&
-                proposal.hyperlink_identity_keys.find(cell.hyperlink_id) ==
-                    proposal.hyperlink_identity_keys.end())
-            {
-                needs_active_identity_lookup = true;
-                break;
-            }
-        }
-        if (needs_active_identity_lookup) {
-            break;
-        }
-    }
-    if (needs_active_identity_lookup) {
-        active_identity_keys_by_id = active_hyperlink_identity_keys_by_id();
-    }
-
-    const terminal_hyperlink_identity_by_id_t* active_identity_keys =
-        active_identity_keys_by_id.has_value()
-            ? &*active_identity_keys_by_id
-            : nullptr;
+    std::optional<terminal_hyperlink_identity_by_id_t> active_identity_keys;
     for (int row = 0; row < static_cast<int>(proposal.rows.size()); ++row) {
         const Terminal_screen_row& recovered_row =
             proposal.rows[static_cast<std::size_t>(row)];
@@ -8252,9 +8154,9 @@ void Terminal_screen_model::accept_primary_repaint_recovery_proposal(
         const std::optional<terminal_history_handle_t> final_handle = append_scrollback_row(
             recovered_row,
             "accept-primary-repaint-recovery-proposal",
+            active_identity_keys,
             proposal.metadata.provenance_source,
-            &proposal.hyperlink_identity_keys,
-            active_identity_keys);
+            &proposal.hyperlink_identity_keys);
         terminal_selection_survivor_proof_t proof;
         proof.old_handle                   = old_handle;
         proof.candidate_predecessor_handle = old_handle;
@@ -10006,7 +9908,7 @@ void Terminal_screen_model::publish_pending_changes(ingest_publication_t& public
 #if VNM_TERMINAL_PROFILING_ENABLED
     const std::size_t previous_dirty_row_count = publication.dirty_rows.size();
 #endif
-    publication.dirty_rows.insert(m_dirty_rows.begin(), m_dirty_rows.end());
+    accumulate_pending_changes(publication);
 #if VNM_TERMINAL_PROFILING_ENABLED
     if (m_dirty_row_stats.enabled) {
         ++m_dirty_row_stats.publish_pending_calls;
@@ -10019,22 +9921,6 @@ void Terminal_screen_model::publish_pending_changes(ingest_publication_t& public
         bucket.published_unique_rows += published_unique_rows;
     }
 #endif
-    publication.viewport_changed =
-        publication.viewport_changed || m_viewport_changed;
-    publication.terminal_content_changed =
-        publication.terminal_content_changed || m_terminal_content_changed;
-    publication.active_buffer_changed =
-        publication.active_buffer_changed || m_active_buffer_changed;
-    publication.grid_reflow_changed =
-        publication.grid_reflow_changed || m_grid_reflow_changed;
-    publication.mode_state_changed =
-        publication.mode_state_changed || m_mode_state_changed;
-    publication.mouse_reporting_mode_changed =
-        publication.mouse_reporting_mode_changed ||
-        m_mouse_reporting_mode_changed;
-    publication.alternate_scroll_mode_changed =
-        publication.alternate_scroll_mode_changed ||
-        m_alternate_scroll_mode_changed;
     clear_dirty();
 }
 
@@ -10389,44 +10275,32 @@ void Terminal_screen_model::compact_hyperlink_ids()
         m_active_hyperlink_ids.size() + k_terminal_hyperlink_prune_threshold;
 }
 
-Terminal_screen_model::retained_row_record_t Terminal_screen_model::seal_retained_row_record(
+Terminal_history_row_record Terminal_screen_model::seal_retained_row_record(
     const Terminal_screen_row&               screen_row,
     Terminal_retained_line_provenance_source source,
-    const std::map<Terminal_hyperlink_id, QByteArray>* hyperlink_identity_keys,
-    const terminal_hyperlink_identity_by_id_t* active_hyperlink_identity_keys_by_id)
+    const terminal_hyperlink_identity_by_id_t* preserved_identity_keys,
+    std::optional<terminal_hyperlink_identity_by_id_t>& active_identity_keys)
 {
-    retained_row_record_t record;
-    record.row                   = screen_row;
+    Terminal_history_row_record record;
+    record.provenance            = screen_row.retained_line_provenance;
+    record.content_origin_spans  = screen_row.content_origin_spans;
+    record.image_slice           = screen_row.image_slice;
     record.metadata.source_width = m_config.grid_size.columns;
     record.metadata.wrap_state = screen_row.soft_wrap_columns > 0
         ? Terminal_retained_row_wrap_state::SOFT_WRAP
         : Terminal_retained_row_wrap_state::HARD_BOUNDARY;
     if (source != Terminal_retained_line_provenance_source::TERMINAL_STORAGE) {
-        rebase_retained_line_id_preserving_content(record.row, source);
+        rebase_retained_line_id_preserving_content(record.provenance, source);
     }
-    materialize_retained_row_styles(record);
-    materialize_retained_row_hyperlinks(
-        record,
-        hyperlink_identity_keys,
-        active_hyperlink_identity_keys_by_id);
-    return record;
-}
 
-Terminal_history_row_record Terminal_screen_model::history_row_record_from_retained_record(
-    retained_row_record_t&& retained_record)
-{
-    Terminal_history_row_record history_record;
-    history_record.provenance              = retained_record.row.retained_line_provenance;
-    history_record.content_origin_spans    = std::move(retained_record.row.content_origin_spans);
-    history_record.style_table             = std::move(retained_record.style_table);
-    history_record.hyperlink_identity_keys = std::move(retained_record.hyperlink_identity_keys);
-    history_record.metadata                = retained_record.metadata;
-    history_record.image_slice             = std::move(retained_record.row.image_slice);
-    history_record.cells.reserve(retained_record.row.cells.size());
-
-    for (Cell& cell : retained_record.row.cells) {
-        history_record.cells.push_back({
-            std::move(cell.text),
+    // Keep the live row intact until history accepts the record. Only the
+    // codec's cells need their style and hyperlink ids localized.
+    bool has_styles     = false;
+    bool has_hyperlinks = false;
+    record.cells.reserve(screen_row.cells.size());
+    for (const Cell& cell : screen_row.cells) {
+        record.cells.push_back({
+            cell.text,
             cell.display_width,
             cell.wide_continuation,
             cell.occupied,
@@ -10434,9 +10308,16 @@ Terminal_history_row_record Terminal_screen_model::history_row_record_from_retai
             cell.hyperlink_id,
             cell.protected_cell,
         });
+        has_styles     |= cell.style_id     != k_default_terminal_style_id;
+        has_hyperlinks |= cell.hyperlink_id != k_no_terminal_hyperlink_id;
     }
-
-    return history_record;
+    if (has_styles) {
+        materialize_retained_row_styles(record);
+    }
+    if (has_hyperlinks) {
+        materialize_retained_row_hyperlinks(record, preserved_identity_keys, active_identity_keys);
+    }
+    return record;
 }
 
 Terminal_screen_model::retained_row_record_t
@@ -10491,12 +10372,10 @@ Terminal_screen_model::retained_row_record_from_history_row_record(
 }
 
 void Terminal_screen_model::materialize_retained_row_styles(
-    retained_row_record_t& row) const
+    Terminal_history_row_record& row) const
 {
-    row.style_table.clear();
-
     std::map<terminal_text_style_lookup_key_t, Terminal_style_id> row_refs_by_style;
-    for (Cell& cell : row.row.cells) {
+    for (Terminal_history_row_cell& cell : row.cells) {
         if (cell.style_id == k_default_terminal_style_id) {
             continue;
         }
@@ -10529,46 +10408,29 @@ void Terminal_screen_model::materialize_retained_row_styles(
 }
 
 void Terminal_screen_model::materialize_retained_row_hyperlinks(
-    retained_row_record_t& row,
-    const std::map<Terminal_hyperlink_id, QByteArray>* preserved_identity_keys,
-    const terminal_hyperlink_identity_by_id_t* active_identity_keys_by_id) const
+    Terminal_history_row_record& row,
+    const terminal_hyperlink_identity_by_id_t* preserved_identity_keys,
+    std::optional<terminal_hyperlink_identity_by_id_t>& active_identity_keys) const
 {
-    std::map<Terminal_hyperlink_id, QByteArray> old_identity_keys =
-        std::move(row.hyperlink_identity_keys);
-    row.hyperlink_identity_keys.clear();
-
     std::map<QByteArray, Terminal_hyperlink_id> row_refs_by_identity_key;
-    const terminal_hyperlink_identity_by_id_t* active_identity_keys =
-        active_identity_keys_by_id;
-    std::optional<terminal_hyperlink_identity_by_id_t> lazy_active_identity_keys_by_id;
-    for (Cell& cell : row.row.cells) {
+    for (Terminal_history_row_cell& cell : row.cells) {
         if (cell.hyperlink_id == k_no_terminal_hyperlink_id) {
             continue;
         }
 
-        const Terminal_hyperlink_id source_hyperlink_id = cell.hyperlink_id;
         const QByteArray* identity_key = nullptr;
-
-        auto old_found = old_identity_keys.find(cell.hyperlink_id);
-        if (old_found != old_identity_keys.end()) {
-            identity_key = &old_found->second;
-        }
-        else if (preserved_identity_keys != nullptr) {
-            auto preserved_found =
-                preserved_identity_keys->find(cell.hyperlink_id);
+        if (preserved_identity_keys != nullptr) {
+            const auto preserved_found = preserved_identity_keys->find(cell.hyperlink_id);
             if (preserved_found != preserved_identity_keys->end()) {
                 identity_key = &preserved_found->second;
             }
         }
 
         if (identity_key == nullptr) {
-            if (active_identity_keys == nullptr) {
-                lazy_active_identity_keys_by_id = active_hyperlink_identity_keys_by_id();
-                active_identity_keys = &*lazy_active_identity_keys_by_id;
+            if (!active_identity_keys.has_value()) {
+                active_identity_keys = active_hyperlink_identity_keys_by_id();
             }
-
-            const auto active_found =
-                active_identity_keys->find(source_hyperlink_id);
+            const auto active_found = active_identity_keys->find(cell.hyperlink_id);
             if (active_found != active_identity_keys->end()) {
                 identity_key = &active_found->second;
             }

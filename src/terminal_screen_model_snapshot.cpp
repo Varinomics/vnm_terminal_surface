@@ -433,10 +433,12 @@ Terminal_render_snapshot Terminal_screen_model::render_snapshot_with_row_count(
 
 int Terminal_screen_model::primary_content_bottom_row_exclusive() const
 {
-    int occupied_bottom = 0;
+    // The logical cursor already extends the content through its row.
+    const int cursor_bottom = terminal_canvas_content_bottom_row_exclusive(
+        m_config.grid_size.rows, 0, m_cursor.row);
     const auto& active_rows = primary_active_grid_rows();
     std::vector<Cell> projected;
-    for (int row = m_config.grid_size.rows - 1; row >= 0; --row) {
+    for (int row = m_config.grid_size.rows - 1; row >= cursor_bottom; --row) {
         const auto& active = active_rows[static_cast<std::size_t>(row)];
         const auto& cells = row_cells_for_current_geometry(active.cells, projected);
         if ((active.image_slice && active.image_slice->first_column < m_config.grid_size.columns) ||
@@ -444,12 +446,10 @@ int Terminal_screen_model::primary_content_bottom_row_exclusive() const
                 return cell.occupied && !cell.wide_continuation;
             }))
         {
-            occupied_bottom = row + 1;
-            break;
+            return row + 1;
         }
     }
-    return terminal_canvas_content_bottom_row_exclusive(
-        m_config.grid_size.rows, occupied_bottom, m_cursor.row);
+    return cursor_bottom;
 }
 
 Terminal_presentation_mapping Terminal_screen_model::presentation_mapping() const
