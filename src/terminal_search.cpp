@@ -53,6 +53,11 @@ struct Search_match_row
     terminal_history_handle_t        history_handle;
     std::vector<search_match_span_t> spans;
     int                              first_match_ordinal_in_retained_line = 0;
+
+    auto line_identity() const
+    {
+        return std::pair{history_handle.byte_sequence, history_handle.content_generation};
+    }
 };
 
 using Search_match_rows = std::map<search_match_row_key_t, Search_match_row>;
@@ -371,7 +376,7 @@ struct Terminal_search_controller::Shared_state
             }
         }
         corpus.identity = next;
-        finish_result(result, desired, refresh_anchor, true);
+        finish_result(result, desired, refresh_anchor, result.end_retained_ordinal);
         desired_work = std::move(desired);
         return true;
     }
@@ -667,7 +672,11 @@ private:
 
             {
                 std::lock_guard<std::mutex> corpus_lock(corpus_mutex);
-                const Corpus_changes changes = apply_updates(std::move(updates));
+                const bool same_query =
+                    worker_query == desired.query &&
+                    worker_query_generation == desired.query_generation;
+                const Corpus_changes changes = apply_updates(
+                    std::move(updates), same_query && worker_matches_valid);
                 if (desired.query.isEmpty() || !desired.source_available) {
                     refresh_anchor.reset();
                     worker_query = desired.query;
@@ -681,18 +690,10 @@ private:
                                 desired.source_identity.active_buffer &&
                             refresh_anchor->identity.active_buffer_epoch ==
                                 desired.source_identity.active_buffer_epoch);
-                    if (worker_query != desired.query ||
-                        worker_query_generation != desired.query_generation ||
-                        !refresh_anchor_matches_source)
-                    {
+                    if (!same_query || !refresh_anchor_matches_source) {
                         refresh_anchor.reset();
                     }
-                    const bool full_scan =
-                        !worker_matches_valid                    ||
-                        worker_query != desired.query            ||
-                        worker_query_generation != desired.query_generation ||
-                        changes.rescan_all;
-                    const bool committed = full_scan
+                    const bool committed = changes.rescan_all
                         ? run_full_scan(desired, refresh_anchor)
                         : run_incremental_scan(desired, changes, refresh_anchor);
                     if (!committed) {
@@ -737,9 +738,12 @@ private:
         }
     }
 
-    Corpus_changes apply_updates(std::vector<Terminal_search_source_update> updates)
+    Corpus_changes apply_updates(std::vector<Terminal_search_source_update> updates, bool reuse_matches)
     {
         Corpus_changes changes;
+        // The published corpus must stay current even with search closed. Only
+        // a continuing query needs the row sets for an incremental scan.
+        changes.rescan_all = !reuse_matches;
         for (Terminal_search_source_update& update : updates) {
             changes.rescan_all = changes.rescan_all || update.rescan_all_rows;
             if (!corpus.initialized || update.reset_retained_rows) {
@@ -758,7 +762,9 @@ private:
             corpus.first_retained_ordinal = update.first_retained_ordinal;
 
             for (Terminal_search_source_row& row : update.retained_rows) {
-                changes.changed_retained_ordinals.insert(row.retained_ordinal);
+                if (!changes.rescan_all) {
+                    changes.changed_retained_ordinals.insert(row.retained_ordinal);
+                }
                 corpus.primary_retained_rows.push_back(
                     make_search_corpus_row(row));
             }
@@ -798,7 +804,9 @@ private:
                     changes.rescan_all = true;
                     continue;
                 }
-                changes.changed_active_rows.insert(row.active_grid_row);
+                if (!changes.rescan_all) {
+                    changes.changed_active_rows.insert(row.active_grid_row);
+                }
                 active_rows[active_index] = make_search_corpus_row(row);
             }
             if (corpus.initialized &&
@@ -1027,30 +1035,17 @@ private:
         {
             refresh_anchor = current_match_for_result(completed);
         }
-        for (auto it = completed.matches.begin(); it != completed.matches.end();) {
-            const bool evicted_retained =
-                !it->first.active_grid &&
-                (it->first.position < corpus.first_retained_ordinal ||
-                    it->first.position >= corpus.end_retained_ordinal);
-            const bool changed_retained =
-                !it->first.active_grid &&
-                changes.changed_retained_ordinals.contains(it->first.position);
-            const bool changed_active =
-                it->first.active_grid &&
-                (changes.reset_active_rows ||
-                    changes.changed_active_rows.contains(
-                        static_cast<int>(it->first.position)));
-            if (changed_active || evicted_retained || changed_retained) {
-                it = completed.matches.erase(it);
-            }
-            else {
-                ++it;
+        const std::uint64_t prefix_end = evict_retained_matches(completed);
+        if (changes.reset_active_rows) {
+            completed.matches.erase(completed.matches.lower_bound({true, 0U}), completed.matches.end());
+        }
+        else {
+            for (int active_row : changes.changed_active_rows) {
+                completed.matches.erase({true, static_cast<std::uint64_t>(active_row)});
             }
         }
-        completed.matches.insert(
-            std::make_move_iterator(replacements.begin()),
-            std::make_move_iterator(replacements.end()));
-        finish_result(completed, desired, refresh_anchor);
+        completed.matches.merge(replacements);
+        finish_result(completed, desired, refresh_anchor, prefix_end);
         if (desired_work_generation.load(std::memory_order_acquire) !=
             desired.work_generation)
         {
@@ -1069,11 +1064,37 @@ private:
         return true;
     }
 
+    // Between structural scans history can only evict a prefix and append a
+    // suffix. Surviving matches keep their per-line ordinals unless eviction
+    // takes a matching fragment of a line with other matching fragments.
+    std::uint64_t evict_retained_matches(Result& completed) const
+    {
+        std::uint64_t prefix_end = completed.end_retained_ordinal;
+        auto row = completed.matches.begin();
+        while (row != completed.matches.end() && !row->first.active_grid &&
+               row->first.position < corpus.first_retained_ordinal)
+        {
+            const int count = static_cast<int>(row->second.spans.size());
+            const auto line = completed.retained_match_ordinals.find(row->second.line_identity());
+            line->second -= count;
+            if (line->second == 0) {
+                completed.retained_match_ordinals.erase(line);
+            }
+            else {
+                prefix_end = 0U;
+            }
+            completed.retained_match_count -= count;
+            completed.current_match_number -= count;
+            row = completed.matches.erase(row);
+        }
+        return prefix_end;
+    }
+
     void finish_result(
         Result&                                      completed,
         const Desired_work&                          desired,
         const std::optional<terminal_search_match_t>& refresh_anchor,
-        bool                                         active_only = false)
+        std::uint64_t                                prefix_end = 0U)
     {
         completed.source_identity = desired.source_identity;
         completed.query = desired.query;
@@ -1081,21 +1102,17 @@ private:
         completed.source_revision = desired.source_revision;
         completed.first_retained_ordinal = corpus.first_retained_ordinal;
         completed.end_retained_ordinal = corpus.end_retained_ordinal;
-        if (!active_only) {
+        if (prefix_end == 0U) {
             completed.retained_match_count = 0;
             completed.retained_match_ordinals.clear();
         }
-        completed.match_count = active_only ? completed.retained_match_count : 0;
+        const int prefix_count = completed.retained_match_count;
+        completed.match_count = prefix_count;
         std::map<std::pair<std::uint64_t, std::uint64_t>, int> next_match_ordinals;
-        const auto first_row = active_only
-            ? completed.matches.lower_bound({true, 0U})
-            : completed.matches.begin();
+        const auto first_row = completed.matches.lower_bound({false, prefix_end});
         for (auto match_row = first_row; match_row != completed.matches.end(); ++match_row) {
             auto& [key, row] = *match_row;
-            const auto line = std::pair{
-                row.history_handle.byte_sequence,
-                row.history_handle.content_generation,
-            };
+            const auto line = row.line_identity();
             int* ordinal = nullptr;
             if (key.active_grid) {
                 auto [position, inserted] = next_match_ordinals.try_emplace(line, 0);
@@ -1117,10 +1134,11 @@ private:
             completed.match_count += static_cast<int>(row.spans.size());
         }
 
-        // Active rows follow retained rows, so their changes cannot alter a
-        // retained current match's identity or one-based display index.
-        if (active_only && completed.current_row.has_value() &&
-            !completed.current_row->active_grid)
+        // The current match in the untouched prefix has already been adjusted
+        // for eviction. A former active match may now be in the appended rows.
+        if (completed.current_row.has_value() && !completed.current_row->active_grid &&
+            completed.current_row->position >= completed.first_retained_ordinal &&
+            completed.current_row->position < prefix_end)
         {
             completed.completion_ready = true;
             return;
@@ -1130,7 +1148,7 @@ private:
         completed.current_row_match_ordinal = 0;
         completed.current_match_number = 0;
         if (refresh_anchor.has_value()) {
-            int number = active_only ? completed.retained_match_count : 0;
+            int number = prefix_count;
             for (auto match_row = first_row; match_row != completed.matches.end(); ++match_row) {
                 const auto& [key, row] = *match_row;
                 const int row_match_count = static_cast<int>(row.spans.size());
@@ -1152,25 +1170,24 @@ private:
             const std::int64_t preferred_public_row = refresh_anchor.has_value()
                 ? refresh_anchor->public_row
                 : desired.preferred_public_row;
-            auto selected = first_row;
+            // After eviction the prior public row can point inside the surviving prefix.
+            const bool in_prefix = prefix_count > 0 &&
+                preferred_public_row < static_cast<std::int64_t>(prefix_end - completed.first_retained_ordinal);
+            auto selected = in_prefix ? completed.matches.begin() : first_row;
+            int number = in_prefix ? 1 : prefix_count + 1;
             while (selected != completed.matches.end() &&
                    public_row_for_key(completed, selected->first) <
                        preferred_public_row)
             {
+                number += static_cast<int>(selected->second.spans.size());
                 ++selected;
             }
             if (selected == completed.matches.end()) {
                 selected = completed.matches.begin();
+                number = 1;
             }
             completed.current_row = selected->first;
             completed.current_row_match_ordinal = 0;
-            int number = 1;
-            if (selected != completed.matches.begin()) {
-                number += active_only ? completed.retained_match_count : 0;
-                for (auto row = first_row; row != selected; ++row) {
-                    number += static_cast<int>(row->second.spans.size());
-                }
-            }
             completed.current_match_number = number;
         }
         completed.completion_ready = true;
