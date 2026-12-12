@@ -2343,11 +2343,11 @@ struct VNM_TerminalSurface::Private
                         if (surface_ptr == nullptr) {
                             return;
                         }
-                        const auto report = surface_private.qsg_atlas_recorder->snapshot();
-                        if (!surface_private.input_follows_committed_frame() && report.rendered_snapshot &&
-                            !frame_uses_presentation(report.rendered_snapshot))
-                        {
-                            surface_private.presentation_retiring = false;
+                        if (!surface_private.input_follows_committed_frame()) {
+                            const auto frame = surface_private.committed_input_frame();
+                            if (frame.snapshot && !frame_uses_presentation(frame.snapshot)) {
+                                surface_private.presentation_retiring = false;
+                            }
                         }
                     }
                 }
@@ -2463,12 +2463,7 @@ struct VNM_TerminalSurface::Private
 
     QRectF input_method_cursor_rectangle(const VNM_TerminalSurface& surface) const
     {
-        const auto report = (input_follows_committed_frame() || presentation_retiring) && qsg_atlas_recorder
-            ? qsg_atlas_recorder->snapshot() : term::Qsg_atlas_frame_report{};
-        const bool projected = input_follows_committed_frame() ||
-            (presentation_retiring && frame_uses_presentation(report.rendered_snapshot));
-        const auto snapshot = projected ? committed_input_frame(report) : render_snapshot;
-        const auto metrics = projected ? committed_input_metrics(report) : cell_metrics;
+        const auto [snapshot, metrics] = current_input_frame();
         const qreal cell_width = term::is_valid_cell_metrics(metrics)
             ? metrics.width
             : 1.0;
@@ -2993,6 +2988,7 @@ struct VNM_TerminalSurface::Private
 
     void clear_wheel_remainders()
     {
+        last_wheel_publication.reset();
         wheel_scroll_angle_remainder = 0.0;
         wheel_scroll_pixel_remainder = 0.0;
         clear_zoom_wheel_remainders();
@@ -3098,30 +3094,33 @@ struct VNM_TerminalSurface::Private
     std::shared_ptr<const term::Terminal_render_snapshot>  display_input_snapshot;
     term::terminal_cell_metrics_t                          display_input_metrics;
 
-    void sample_display_input()
+    term::Qsg_atlas_input_frame committed_input_frame() const
+    {
+        return qsg_atlas_recorder ? qsg_atlas_recorder->input_frame() : term::Qsg_atlas_input_frame{};
+    }
+
+    term::Qsg_atlas_input_frame current_input_frame() const
+    {
+        const bool follows = input_follows_committed_frame();
+        if (follows || presentation_retiring) {
+            const auto frame = committed_input_frame();
+            if (frame.snapshot && (follows || frame_uses_presentation(frame.snapshot))) {
+                return frame;
+            }
+        }
+        return {follows ? display_snapshot : render_snapshot, cell_metrics};
+    }
+
+    bool sample_display_input()
     {
         // Retain a committed native frame too: draining this input frontier
         // may switch from alternate-screen native layout to primary content
         // presentation before the event is routed.
-        const auto report = qsg_atlas_recorder ? qsg_atlas_recorder->snapshot() : term::Qsg_atlas_frame_report{};
-        display_input_projected = input_follows_committed_frame() ||
-            frame_uses_presentation(report.rendered_snapshot);
-        display_input_snapshot = committed_input_frame(report);
-        display_input_metrics = committed_input_metrics(report);
-    }
-
-    // Input addresses the frame the renderer committed. Until it has drawn
-    // one, the frame it was handed is what the user is about to see.
-    std::shared_ptr<const term::Terminal_render_snapshot> committed_input_frame(
-        const term::Qsg_atlas_frame_report& report) const
-    {
-        return report.rendered_snapshot ? report.rendered_snapshot : display_snapshot;
-    }
-
-    term::terminal_cell_metrics_t committed_input_metrics(
-        const term::Qsg_atlas_frame_report& report) const
-    {
-        return report.rendered_snapshot ? report.rendered_touch_cell_metrics : cell_metrics;
+        const auto frame = committed_input_frame();
+        display_input_projected = input_follows_committed_frame() || frame_uses_presentation(frame.snapshot);
+        display_input_snapshot  = frame.snapshot ? frame.snapshot : display_snapshot;
+        display_input_metrics   = frame.snapshot ? frame.cell_metrics : cell_metrics;
+        return frame.snapshot != nullptr;
     }
 
     static bool selection_frame_follows_scrolling_tail(
@@ -3318,6 +3317,7 @@ struct VNM_TerminalSurface::Private
     std::uint64_t                                          atlas_completion_report_generation_for_testing = 0U;
     bool                                                   atlas_completion_report_drew_for_testing = false;
     QString                                                qsg_atlas_font_epoch_key;
+    std::weak_ptr<const term::Terminal_render_snapshot>     last_wheel_publication;
     qreal                                                  wheel_scroll_angle_remainder       = 0.0;
     qreal                                                  wheel_scroll_pixel_remainder       = 0.0;
     qreal                                                  wheel_zoom_angle_remainder         = 0.0;
@@ -3485,12 +3485,11 @@ VNM_TerminalSurface::VNM_TerminalSurface(QQuickItem* parent)
             [this](QString reason) { emit touch_selection_notice(std::move(reason)); },
             [this] { return backend_ready(); },
             [this](QPointF position) -> std::optional<vnm_terminal::terminal_mouse_target_t> {
-                const auto report = term::VNM_TerminalSurface_render_bridge::qsg_atlas_frame(*this);
-                return term::terminal_mouse_target(
-                    report.rendered_snapshot, report.rendered_touch_cell_metrics, position);
+                const auto frame = m_private->committed_input_frame();
+                return term::terminal_mouse_target(frame.snapshot, frame.cell_metrics, position);
             },
             [this] {
-                const auto metrics = term::VNM_TerminalSurface_render_bridge::qsg_atlas_frame(*this).rendered_touch_cell_metrics;
+                const auto metrics = m_private->committed_input_frame().cell_metrics;
                 return QSizeF(metrics.width, metrics.height);
             },
         },
@@ -3614,12 +3613,8 @@ VNM_TerminalSurface::Input_frontier_scope::Input_frontier_scope(
 {
     const bool outer_frontier = m_surface.m_private != nullptr &&
         m_surface.m_private->display_input_depth++ == 0;
-    if (outer_frontier) {
-        m_surface.m_private->sample_display_input();
-    }
-    const bool refresh_uncommitted_fallback = outer_frontier &&
-        (!m_surface.m_private->qsg_atlas_recorder ||
-            !m_surface.m_private->qsg_atlas_recorder->snapshot().rendered_snapshot);
+    const bool refresh_uncommitted_fallback =
+        outer_frontier && !m_surface.m_private->sample_display_input();
     if (m_surface.m_private == nullptr || m_surface.m_private->session == nullptr) {
         return;
     }
@@ -5094,16 +5089,9 @@ void VNM_TerminalSurface::handle_text_area_resize_arbitration_timeout()
 QByteArray VNM_TerminalSurface::explicit_hyperlink_at(qreal x, qreal y) const
 {
     Q_ASSERT(thread() == QThread::currentThread());
-    const auto report = (m_private->input_follows_committed_frame() || m_private->presentation_retiring) &&
-            m_private->qsg_atlas_recorder
-        ? m_private->qsg_atlas_recorder->snapshot() : term::Qsg_atlas_frame_report{};
-    const bool projected = m_private->input_follows_committed_frame() ||
-        m_private->frame_uses_presentation(report.rendered_snapshot);
+    const auto frame = m_private->current_input_frame();
     const std::optional<Surface_hyperlink_target> hyperlink =
-        explicit_hyperlink_for_local_point(
-            projected ? m_private->committed_input_frame(report) : m_private->render_snapshot,
-            projected ? m_private->committed_input_metrics(report) : m_private->cell_metrics,
-            QPointF(x, y));
+        explicit_hyperlink_for_local_point(frame.snapshot, frame.cell_metrics, QPointF(x, y));
     return hyperlink.has_value() ? hyperlink->uri : QByteArray{};
 }
 
@@ -7994,6 +7982,18 @@ void VNM_TerminalSurface::wheelEvent(QWheelEvent* event)
         return route_alternate_wheel_to_keys();
     };
 
+    // Local deltas accumulate between paints. Only the exact publication
+    // produced by the preceding wheel move can continue that scroll. Mouse
+    // reports still require a usable committed frame and its coordinates.
+    auto scroll_snapshot = wheel_snapshot;
+    if (!scroll_snapshot && m_private->render_snapshot == m_private->last_wheel_publication.lock() &&
+        (m_wheel_event_policy != Wheel_event_policy::APPLICATION_CONTROLLED ||
+            m_mouse_reporting_policy == Mouse_reporting_policy::DISABLED ||
+            !snapshot_has_terminal_mouse_tracking(m_private->render_snapshot)))
+    {
+        scroll_snapshot = m_private->render_snapshot;
+    }
+
     const auto scroll_viewport_locally = [&](bool trace_on_failure) -> bool {
         local_scroll_attempted = true;
         if (!term::has_vertical_wheel_delta(*event)) {
@@ -8019,7 +8019,7 @@ void VNM_TerminalSurface::wheelEvent(QWheelEvent* event)
             return false;
         }
 
-        if (wheel_snapshot == nullptr) {
+        if (scroll_snapshot == nullptr) {
             event->ignore();
             local_scroll_block_reason = QStringLiteral("no_publication");
             if (trace_on_failure) {
@@ -8031,7 +8031,7 @@ void VNM_TerminalSurface::wheelEvent(QWheelEvent* event)
             return false;
         }
 
-        const term::Terminal_viewport_state viewport = wheel_snapshot->viewport;
+        const term::Terminal_viewport_state viewport = scroll_snapshot->viewport;
         const int scroll_direction = vertical_wheel_direction(*event);
         const bool immediate_projection_hold =
             viewport.active_buffer == term::Terminal_buffer_id::PRIMARY &&
@@ -8097,11 +8097,13 @@ void VNM_TerminalSurface::wheelEvent(QWheelEvent* event)
         if (scroll_result.action == term::Terminal_viewport_scroll_action::VIEWPORT_MOVED ||
             deferred_intent_recorded)
         {
-            sync_from_session();
-            trace_viewport_after =
-                m_private->input_snapshot() != nullptr
-                    ? m_private->input_snapshot()->viewport
-                    : m_private->session->viewport_state();
+            const auto publication = m_private->session->latest_render_snapshot_handle();
+            const bool render_publication_blocked_after_scroll =
+                m_private->session->render_publication_blocked();
+            if (publication != m_private->render_snapshot) {
+                m_private->last_wheel_publication = publication;
+            }
+            trace_viewport_after = publication->viewport;
             has_viewport_after   = true;
             local_scroll_applied =
                 scroll_result.action == term::Terminal_viewport_scroll_action::VIEWPORT_MOVED;
@@ -8114,21 +8116,20 @@ void VNM_TerminalSurface::wheelEvent(QWheelEvent* event)
                 viewport_before,
                 trace_viewport_after);
             event->accept();
-            const bool render_publication_blocked_after_scroll =
-                m_private->session->render_publication_blocked();
             const bool public_projection_scroll_visible =
                 render_publication_blocked_after_scroll &&
-                m_private->input_snapshot() != nullptr &&
-                m_private->input_snapshot()->basis ==
-                    term::Terminal_render_snapshot_basis::PUBLIC_PROJECTION &&
-                m_private->input_snapshot()->purpose ==
-                    term::Terminal_render_snapshot_purpose::SCROLL &&
-                m_private->input_snapshot()->public_scroll_diagnostics.visible_scroll_applied;
+                publication->basis == term::Terminal_render_snapshot_basis::PUBLIC_PROJECTION &&
+                publication->purpose == term::Terminal_render_snapshot_purpose::SCROLL &&
+                publication->public_scroll_diagnostics.visible_scroll_applied;
             const bool visible_scroll_applied =
                 local_scroll_applied &&
                 (!render_publication_blocked_after_scroll || public_projection_scroll_visible);
             trace_visible_scroll_applied = visible_scroll_applied;
-            if (visible_scroll_applied && !m_private->shutting_down.load()) {
+            const auto session_generation = m_private->session_generation;
+            sync_from_session();
+            if (visible_scroll_applied && !m_private->shutting_down.load() &&
+                m_private->session_generation == session_generation)
+            {
                 emit viewport_interaction_applied();
             }
             const QString outcome =
@@ -8152,7 +8153,7 @@ void VNM_TerminalSurface::wheelEvent(QWheelEvent* event)
                 viewport_before,
                 scroll_result.action,
                 m_private->session->render_publication_blocked(),
-                wheel_snapshot->modes.synchronized_output);
+                scroll_snapshot->modes.synchronized_output);
             local_scroll_block_reason = noop_outcome;
             finish_trace(
                 QStringLiteral("local_scroll"),
@@ -8173,9 +8174,9 @@ void VNM_TerminalSurface::wheelEvent(QWheelEvent* event)
         }
 
         const bool try_local_scroll_first =
-            wheel_snapshot != nullptr &&
+            scroll_snapshot != nullptr &&
             viewport_state_can_scroll_locally(
-                wheel_snapshot->viewport,
+                scroll_snapshot->viewport,
                 vertical_wheel_direction(*event));
         if (try_local_scroll_first && scroll_viewport_locally(false)) {
             return;
@@ -8194,8 +8195,8 @@ void VNM_TerminalSurface::wheelEvent(QWheelEvent* event)
                 trace_scroll_result.action,
                 m_private->session != nullptr &&
                     m_private->session->render_publication_blocked(),
-                wheel_snapshot != nullptr &&
-                    wheel_snapshot->modes.synchronized_output);
+                scroll_snapshot != nullptr &&
+                    scroll_snapshot->modes.synchronized_output);
             if (local_scroll_block_reason.isEmpty()) {
                 local_scroll_block_reason = final_outcome;
             }

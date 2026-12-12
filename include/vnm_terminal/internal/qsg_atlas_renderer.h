@@ -947,6 +947,12 @@ struct Qsg_atlas_frame_report
                   warm_lazy;
 };
 
+struct Qsg_atlas_input_frame
+{
+    std::shared_ptr<const Terminal_render_snapshot> snapshot;
+    terminal_cell_metrics_t                        cell_metrics;
+};
+
 class Qsg_atlas_recorder final : public QObject
 {
     Q_OBJECT
@@ -980,6 +986,7 @@ public:
         QRect                       viewport_rect,
         bool                        drew);
 
+    Qsg_atlas_input_frame  input_frame() const;
     Qsg_atlas_frame_report snapshot() const;
 
     // One queued status consumer rearms notification with its snapshot. Other
