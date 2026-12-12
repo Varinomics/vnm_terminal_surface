@@ -167,13 +167,18 @@ bool test_smaller_consumer_offset_exceeds_history()
     model.ingest(numbered_lines(31) + QByteArrayLiteral("prompt> "));
     const int history = model.scrollback_size();
     const int consumer_max = history + 24 - 6;
-    const auto native = std::make_shared<const term::Terminal_render_snapshot>(
+    const auto native = std::make_shared<term::Terminal_render_snapshot>(
         model.render_snapshot(request_for(history, 6, consumer_max)));
+    native->search_match_spans = {{4, 0, 1, false}, {1, 2, 1, true}, {1, 0, 1, false}, {6, 0, 1, false}};
     const auto display = term::make_presented_snapshot(native, 6, consumer_max);
     if (!check(display != nullptr, "a small consumer can scroll through its full content range")) {
         return false;
     }
-    return check(display->viewport.offset_from_tail == consumer_max && consumer_max > history &&
+    const auto& matches = display->search_match_spans;
+    return check(matches.size() == 3U && matches[0].row == 1 && matches[0].current &&
+            matches[1].row == 1 && !matches[1].current && matches[2].row == 4,
+            "projection clips matches to displayed rows and preserves their order within each row") &&
+        check(display->viewport.offset_from_tail == consumer_max && consumer_max > history &&
             native->viewport.offset_from_tail == history,
                "consumer offset is independent of the native source offset") &&
         check(display->display_row_logical_rows.front() == 0 &&

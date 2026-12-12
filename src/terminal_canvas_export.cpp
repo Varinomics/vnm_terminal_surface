@@ -10,11 +10,11 @@
 #include "vnm_terminal/internal/vnm_terminal_surface_render_bridge.h"
 #include "vnm_terminal/vnm_terminal_surface.h"
 
-#include <QByteArray>
 #include <QFontInfo>
 #include <QThread>
-#include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -52,35 +52,38 @@ vnm_terminal::Terminal_canvas_cursor_shape canvas_cursor_shape(
     return Canvas_shape::BLOCK;
 }
 
-vnm_terminal::Terminal_canvas_export_result export_snapshot_frame(
-    const VNM_TerminalSurface& surface,
-    const std::shared_ptr<const term::Terminal_render_snapshot>& snapshot,
-    bool allow_wide_styles,
-    int exported_rows)
+// Write cells and their attachments directly into the owning frame or
+// coverage interval. Only the enclosing frame publishes geometry and cursor.
+template <typename Rows>
+vnm_terminal::Terminal_canvas_export_status export_snapshot_rows(
+    const VNM_TerminalSurface&            surface,
+    const term::Terminal_render_snapshot& snapshot,
+    bool                                  allow_wide_styles,
+    Rows&                                 frame)
 {
     using namespace vnm_terminal;
-    if (term::validate_render_snapshot(*snapshot).status !=
+    if (term::validate_render_snapshot(snapshot).status !=
         term::Terminal_render_snapshot_status::OK)
     {
-        return {Terminal_canvas_export_status::INVALID_SOURCE_FRAME, {}};
+        return Terminal_canvas_export_status::INVALID_SOURCE_FRAME;
     }
 
-    if (snapshot->grid_size.rows > k_terminal_canvas_max_rows) {
-        return {Terminal_canvas_export_status::ROW_LIMIT_EXCEEDED, {}};
+    if (snapshot.grid_size.rows > k_terminal_canvas_max_rows) {
+        return Terminal_canvas_export_status::ROW_LIMIT_EXCEEDED;
     }
-    if (snapshot->grid_size.columns > k_terminal_canvas_max_columns) {
-        return {Terminal_canvas_export_status::COLUMN_LIMIT_EXCEEDED, {}};
+    if (snapshot.grid_size.columns > k_terminal_canvas_max_columns) {
+        return Terminal_canvas_export_status::COLUMN_LIMIT_EXCEEDED;
     }
     if (!terminal_canvas_grid_fits_cell_budget(
-            snapshot->grid_size.rows,
-            snapshot->grid_size.columns) ||
-        snapshot->cells.size() > k_terminal_canvas_max_cells)
+            snapshot.grid_size.rows,
+            snapshot.grid_size.columns) ||
+        snapshot.cells.size() > k_terminal_canvas_max_cells)
     {
-        return {Terminal_canvas_export_status::CELL_LIMIT_EXCEEDED, {}};
+        return Terminal_canvas_export_status::CELL_LIMIT_EXCEEDED;
     }
     // A render snapshot also retains styles used only by earlier output.
     // The bounded canvas palette belongs to the cells this frame exports.
-    std::vector<int> exported_style_ids(snapshot->styles.size(), -1);
+    std::vector<int> exported_style_ids(snapshot.styles.size(), -1);
     std::vector<term::Terminal_style_id> referenced_styles{
         term::k_default_terminal_style_id,
     };
@@ -88,8 +91,8 @@ vnm_terminal::Terminal_canvas_export_result export_snapshot_frame(
     const std::size_t style_limit = allow_wide_styles
         ? k_terminal_canvas_max_wide_styles
         : k_terminal_canvas_max_styles;
-    for (const term::Terminal_render_cell& source_cell : snapshot->cells) {
-        if (source_cell.wide_continuation || source_cell.position.row >= exported_rows) {
+    for (const term::Terminal_render_cell& source_cell : snapshot.cells) {
+        if (source_cell.wide_continuation) {
             continue;
         }
         int& exported_style_id = exported_style_ids[source_cell.style_id];
@@ -97,125 +100,67 @@ vnm_terminal::Terminal_canvas_export_result export_snapshot_frame(
             continue;
         }
         if (referenced_styles.size() == style_limit) {
-            return {Terminal_canvas_export_status::STYLE_LIMIT_EXCEEDED, {}};
+            return Terminal_canvas_export_status::STYLE_LIMIT_EXCEEDED;
         }
         exported_style_id = static_cast<int>(referenced_styles.size());
         referenced_styles.push_back(source_cell.style_id);
     }
 
-    auto frame = std::make_shared<Terminal_canvas_frame>();
-    const term::terminal_cell_metrics_t cell_metrics =
-        term::VNM_TerminalSurface_render_bridge::cell_metrics(surface);
-    if (!term::is_valid_cell_metrics(cell_metrics) ||
-        !std::isfinite(surface.width()) || surface.width() <= 0.0 ||
-        !std::isfinite(surface.height()) || surface.height() <= 0.0)
-    {
-        return {Terminal_canvas_export_status::INVALID_SOURCE_FRAME, {}};
-    }
-    frame->rows                        = snapshot->grid_size.rows;
-    frame->columns                     = snapshot->grid_size.columns;
-    frame->font_size                   = surface.font_size();
-    const QFontInfo active_font(term::vnm_terminal_font(
-        surface.font_family(),
-        surface.effective_font_size(),
-        term::window_logical_dpi(surface.window())));
-    frame->font_family                 = active_font.family();
-    frame->font_style                  = active_font.styleName();
-    frame->font_weight                 = active_font.weight();
-    frame->font_italic                 = active_font.italic();
-    frame->cell_width                  = cell_metrics.width;
-    frame->cell_height                 = cell_metrics.height;
-    frame->content_width               = surface.width();
-    frame->content_height              = surface.height();
-    frame->sequence                    = snapshot->metadata.sequence;
-    frame->publication_generation      = snapshot->metadata.publication_generation;
-    frame->row_origin_generation       = snapshot->metadata.row_origin_generation;
-    if (snapshot->mouse_input &&
-        snapshot->mouse_input->source.rows == frame->rows &&
-        snapshot->mouse_input->source.columns == frame->columns &&
-        snapshot->mouse_input->source.row_origin_generation == frame->row_origin_generation &&
-        snapshot->mouse_input->source.scrollback_rows == snapshot->viewport.scrollback_rows)
-    {
-        frame->mouse_input = snapshot->mouse_input;
-    }
-    frame->default_foreground_rgba      = snapshot->color_state.default_foreground_rgba;
-    frame->default_background_rgba      = snapshot->color_state.default_background_rgba;
-    frame->cursor_rgba                  = snapshot->color_state.cursor_rgba;
-    frame->reverse_video                = snapshot->modes.reverse_video;
-    frame->cursor.row                   = snapshot->cursor.position.row;
-    frame->cursor.column                = snapshot->cursor.position.column;
-    frame->cursor.shape                 = canvas_cursor_shape(snapshot->cursor.shape);
-    frame->cursor.visible               = snapshot->cursor.visible;
-    frame->cursor.blink_enabled         = snapshot->cursor.blink_enabled;
-    if (snapshot->touch_selection) {
-        frame->selection = *snapshot->touch_selection;
+    frame.rows = snapshot.grid_size.rows;
+    if (snapshot.touch_selection) {
+        frame.selection = *snapshot.touch_selection;
         const auto colors = surface.touch_selection_projection();
-        frame->selection->background_rgba = colors.background_rgba;
-        frame->selection->foreground_rgba = colors.foreground_rgba;
+        frame.selection->background_rgba = colors.background_rgba;
+        frame.selection->foreground_rgba = colors.foreground_rgba;
     }
 
     if (referenced_styles.size() > k_terminal_canvas_max_styles) {
-        frame->wide_styles.emplace();
+        frame.wide_styles.emplace();
     }
-    frame->styles.reserve(referenced_styles.size());
-    frame->color_references.emplace();
-    frame->color_references->styles.reserve(referenced_styles.size());
+    frame.styles.reserve(referenced_styles.size());
+    frame.color_references.emplace();
+    frame.color_references->styles.reserve(referenced_styles.size());
     for (const term::Terminal_style_id source_style_id : referenced_styles) {
-        const term::Terminal_text_style& source_style = snapshot->styles[source_style_id];
-        frame->color_references->styles.push_back({
+        const term::Terminal_text_style& source_style = snapshot.styles[source_style_id];
+        frame.color_references->styles.push_back({
             canvas_color_reference(source_style.foreground),
             canvas_color_reference(source_style.background),
         });
-        frame->styles.push_back({
+        frame.styles.push_back({
             term::resolve_terminal_color_ref(
                 source_style.foreground,
-                snapshot->color_state,
+                snapshot.color_state,
                 true),
             term::resolve_terminal_color_ref(
                 source_style.background,
-                snapshot->color_state,
+                snapshot.color_state,
                 false),
             source_style.attributes,
         });
     }
 
-    std::size_t frame_text_utf8_bytes = 0U;
-    int         occupied_bottom       = 0;
-    frame->cells.reserve(snapshot->cells.size());
-    for (const term::Terminal_render_cell& source_cell : snapshot->cells) {
-        if (source_cell.wide_continuation || source_cell.position.row >= exported_rows) {
+    qsizetype frame_text_utf8_bytes = 0;
+    frame.cells.reserve(snapshot.cells.size());
+    for (const term::Terminal_render_cell& source_cell : snapshot.cells) {
+        if (source_cell.wide_continuation) {
             continue;
         }
 
         if (source_cell.text.code_unit_count() >
             k_terminal_canvas_max_cell_text_utf16_code_units)
         {
-            return {
-                Terminal_canvas_export_status::
-                    CELL_TEXT_UTF16_CODE_UNIT_LIMIT_EXCEEDED,
-                {},
-            };
+            return Terminal_canvas_export_status::CELL_TEXT_UTF16_CODE_UNIT_LIMIT_EXCEEDED;
         }
 
         const auto printable_ascii = source_cell.text.single_printable_ascii_char();
         QString text = printable_ascii
             ? term::printable_ascii_cell_text(*printable_ascii)
             : source_cell.text.to_qstring();
-        const auto counted_text_bytes = terminal_canvas_text_utf8_size(text);
-        const std::size_t cell_text_utf8_bytes =
-            static_cast<std::size_t>(counted_text_bytes ? *counted_text_bytes : text.toUtf8().size());
-        if (cell_text_utf8_bytes >
-            static_cast<std::size_t>(k_terminal_canvas_max_frame_text_utf8_bytes) -
-                frame_text_utf8_bytes)
-        {
-            return {
-                Terminal_canvas_export_status::FRAME_TEXT_UTF8_BYTE_LIMIT_EXCEEDED,
-                {},
-            };
+        frame_text_utf8_bytes += term::canvas_text_bytes(text);
+        if (frame_text_utf8_bytes > k_terminal_canvas_max_frame_text_utf8_bytes) {
+            return Terminal_canvas_export_status::FRAME_TEXT_UTF8_BYTE_LIMIT_EXCEEDED;
         }
-        frame_text_utf8_bytes += cell_text_utf8_bytes;
-        occupied_bottom = source_cell.position.row + 1;
-        frame->cells.push_back({
+        frame.cells.push_back({
             source_cell.position.row,
             source_cell.position.column,
             source_cell.display_width,
@@ -224,32 +169,18 @@ vnm_terminal::Terminal_canvas_export_result export_snapshot_frame(
         });
     }
 
-    terminal_canvas_content_extent_t content_extent;
-    content_extent.content_bottom_row_exclusive =
-        terminal_canvas_content_bottom_row_exclusive(
-            snapshot->grid_size.rows,
-            occupied_bottom,
-            snapshot->cursor.visible ? snapshot->cursor.position.row : -1);
-    content_extent.scrollback_rows = snapshot->viewport.scrollback_rows;
-    content_extent.offset_from_tail = snapshot->viewport.offset_from_tail;
-    content_extent.active_buffer =
-        snapshot->viewport.active_buffer == term::Terminal_buffer_id::ALTERNATE
-        ? Terminal_canvas_buffer::ALTERNATE_BUFFER
-        : Terminal_canvas_buffer::PRIMARY_BUFFER;
-    frame->content_extent = content_extent;
-
-    frame->images.emplace();
-    if (!snapshot->visible_row_images.empty()) {
-        if (snapshot->visible_row_images.size() != static_cast<std::size_t>(frame->rows)) {
-            frame->images->status = Terminal_canvas_images_status::INVALID;
+    frame.images.emplace();
+    if (!snapshot.visible_row_images.empty()) {
+        if (snapshot.visible_row_images.size() != static_cast<std::size_t>(frame.rows)) {
+            frame.images->status = Terminal_canvas_images_status::INVALID;
         }
         else {
-            for (int row = 0; row < exported_rows; ++row) {
-                const auto& slice = snapshot->visible_row_images[static_cast<std::size_t>(row)];
+            for (int row = 0; row < frame.rows; ++row) {
+                const auto& slice = snapshot.visible_row_images[static_cast<std::size_t>(row)];
                 if (slice == nullptr) {
                     continue;
                 }
-                frame->images->rows.push_back({
+                frame.images->rows.push_back({
                     row,
                     slice->first_column,
                     slice->cell_pixel_size.width,
@@ -258,17 +189,14 @@ vnm_terminal::Terminal_canvas_export_result export_snapshot_frame(
                     slice->pixels,
                 });
             }
-            if (!terminal_canvas_images_are_valid(*frame->images, frame->rows)) {
-                frame->images->status = Terminal_canvas_images_status::INVALID;
-                frame->images->rows.clear();
+            if (!terminal_canvas_images_are_valid(*frame.images, frame.rows)) {
+                frame.images->status = Terminal_canvas_images_status::INVALID;
+                frame.images->rows.clear();
             }
         }
     }
 
-    return {
-        Terminal_canvas_export_status::OK,
-        std::move(frame),
-    };
+    return Terminal_canvas_export_status::OK;
 }
 
 vnm_terminal::Terminal_canvas_presentation canvas_presentation(
@@ -311,8 +239,8 @@ vnm_terminal::export_terminal_canvas_frame(
     if (snapshot == nullptr) {
         return {Terminal_canvas_export_status::NO_FRAME, {}};
     }
-    const auto authoritative_grid = term::grid_size_for_geometry(
-        surface.size(), term::VNM_TerminalSurface_render_bridge::cell_metrics(surface));
+    const auto cell_metrics       = term::VNM_TerminalSurface_render_bridge::cell_metrics(surface);
+    const auto authoritative_grid = term::grid_size_for_geometry(surface.size(), cell_metrics);
     if (authoritative_grid.status != term::Terminal_metrics_status::OK ||
         authoritative_grid.grid_size.rows != snapshot->grid_size.rows ||
         authoritative_grid.grid_size.columns != snapshot->grid_size.columns)
@@ -325,38 +253,77 @@ vnm_terminal::export_terminal_canvas_frame(
     {
         return {Terminal_canvas_export_status::INVALID_SOURCE_FRAME, {}};
     }
-    auto result = export_snapshot_frame(surface, snapshot, allow_wide_styles, snapshot->grid_size.rows);
-    if (result.status != Terminal_canvas_export_status::OK) {
-        return result;
+    auto frame = std::make_shared<Terminal_canvas_frame>();
+    const auto status = export_snapshot_rows(surface, *snapshot, allow_wide_styles, *frame);
+    if (status != Terminal_canvas_export_status::OK) {
+        return {status, {}};
     }
-    auto frame = std::make_shared<Terminal_canvas_frame>(*result.frame);
+    frame->columns                     = snapshot->grid_size.columns;
+    frame->font_size                   = surface.font_size();
+    const QFontInfo active_font(term::vnm_terminal_font(
+        surface.font_family(),
+        surface.effective_font_size(),
+        term::window_logical_dpi(surface.window())));
+    frame->font_family                 = active_font.family();
+    frame->font_style                  = active_font.styleName();
+    frame->font_weight                 = active_font.weight();
+    frame->font_italic                 = active_font.italic();
+    frame->cell_width                  = cell_metrics.width;
+    frame->cell_height                 = cell_metrics.height;
+    frame->content_width               = surface.width();
+    frame->content_height              = surface.height();
+    frame->sequence                    = snapshot->metadata.sequence;
+    frame->publication_generation      = snapshot->metadata.publication_generation;
+    frame->row_origin_generation       = snapshot->metadata.row_origin_generation;
+    if (snapshot->mouse_input &&
+        snapshot->mouse_input->source.rows == frame->rows &&
+        snapshot->mouse_input->source.columns == frame->columns &&
+        snapshot->mouse_input->source.row_origin_generation == frame->row_origin_generation &&
+        snapshot->mouse_input->source.scrollback_rows == snapshot->viewport.scrollback_rows)
+    {
+        frame->mouse_input = snapshot->mouse_input;
+    }
+    frame->default_foreground_rgba      = snapshot->color_state.default_foreground_rgba;
+    frame->default_background_rgba      = snapshot->color_state.default_background_rgba;
+    frame->cursor_rgba                  = snapshot->color_state.cursor_rgba;
+    frame->reverse_video                = snapshot->modes.reverse_video;
+    frame->cursor.row                   = snapshot->cursor.position.row;
+    frame->cursor.column                = snapshot->cursor.position.column;
+    frame->cursor.shape                 = canvas_cursor_shape(snapshot->cursor.shape);
+    frame->cursor.visible               = snapshot->cursor.visible;
+    frame->cursor.blink_enabled         = snapshot->cursor.blink_enabled;
+
+    terminal_canvas_content_extent_t content_extent;
+    content_extent.content_bottom_row_exclusive =
+        terminal_canvas_content_bottom_row_exclusive(
+            snapshot->grid_size.rows,
+            frame->cells.empty() ? 0 : frame->cells.back().row + 1,
+            snapshot->cursor.visible ? snapshot->cursor.position.row : -1);
+    content_extent.scrollback_rows = snapshot->viewport.scrollback_rows;
+    content_extent.offset_from_tail = snapshot->viewport.offset_from_tail;
+    content_extent.active_buffer =
+        snapshot->viewport.active_buffer == term::Terminal_buffer_id::ALTERNATE
+        ? Terminal_canvas_buffer::ALTERNATE_BUFFER
+        : Terminal_canvas_buffer::PRIMARY_BUFFER;
+    frame->content_extent = content_extent;
+
     if (snapshot->row_coverage_snapshot) {
         if (!term::render_snapshot_row_coverage_is_coherent(*snapshot)) {
             return {Terminal_canvas_export_status::INVALID_SOURCE_FRAME, {}};
         }
-        const auto& source_coverage = snapshot->row_coverage_snapshot;
-        const auto exported = export_snapshot_frame(
-            surface, source_coverage, allow_wide_styles, source_coverage->grid_size.rows);
-        if (exported.status != Terminal_canvas_export_status::OK) {
-            return exported;
+        const auto& source = *snapshot->row_coverage_snapshot;
+        auto& coverage     = frame->row_coverage.emplace();
+        const auto coverage_status = export_snapshot_rows(surface, source, allow_wide_styles, coverage);
+        if (coverage_status != Terminal_canvas_export_status::OK) {
+            return {coverage_status, {}};
         }
-        Terminal_canvas_row_coverage coverage;
-        coverage.first_logical_row = term::render_snapshot_first_visible_logical_row(*source_coverage);
-        coverage.rows              = source_coverage->grid_size.rows;
-        coverage.styles            = exported.frame->styles;
-        coverage.color_references  = exported.frame->color_references;
-        coverage.cells             = exported.frame->cells;
-        coverage.images            = exported.frame->images;
-        coverage.selection         = exported.frame->selection;
-        coverage.wide_styles       = exported.frame->wide_styles;
+        coverage.first_logical_row = term::render_snapshot_first_visible_logical_row(source);
         if (!terminal_canvas_row_coverage_is_valid(
                 coverage, frame->rows, frame->columns, snapshot->viewport.scrollback_rows))
         {
             return {Terminal_canvas_export_status::INVALID_SOURCE_FRAME, {}};
         }
-        frame->row_coverage = std::move(coverage);
     }
     frame->presentation = presentation;
-    result.frame = std::move(frame);
-    return result;
+    return {Terminal_canvas_export_status::OK, std::move(frame)};
 }

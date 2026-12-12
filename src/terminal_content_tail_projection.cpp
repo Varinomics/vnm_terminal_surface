@@ -1,14 +1,69 @@
 #include "vnm_terminal/internal/terminal_content_tail_projection.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <map>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
 namespace vnm_terminal::internal {
 
 namespace {
+
+// Display rows consume each source in increasing order. Multiple selection
+// ranges can supply spans out of order, so preserve their order within a row.
+template <typename Span>
+class Overlay_rows
+{
+public:
+    explicit Overlay_rows(std::span<const Span> spans)
+    :
+        m_source(spans)
+    {
+        const auto by_row = [](const Span& a, const Span& b) { return a.row < b.row; };
+        if (!std::is_sorted(spans.begin(), spans.end(), by_row)) {
+            m_sorted.assign(spans.begin(), spans.end());
+            std::stable_sort(m_sorted.begin(), m_sorted.end(), by_row);
+        }
+    }
+
+    void append_row(int source_row, int display_row, std::vector<Span>& output)
+    {
+        const auto spans = m_sorted.empty() ? m_source : std::span<const Span>(m_sorted);
+        while (m_next < spans.size() && spans[m_next].row <= source_row) {
+            if (spans[m_next].row == source_row) {
+                output.push_back(spans[m_next]);
+                output.back().row = display_row;
+            }
+            ++m_next;
+        }
+    }
+
+private:
+    std::span<const Span> m_source;
+    std::vector<Span>     m_sorted;
+    std::size_t           m_next = 0;
+};
+
+struct Presentation_source
+{
+    explicit Presentation_source(const Terminal_render_snapshot& snapshot)
+    :
+        rows(snapshot),
+        selection(snapshot.selection_spans),
+        search(snapshot.search_match_spans),
+        touch(snapshot.touch_selection
+            ? std::span<const terminal_canvas_selection_span_t>(snapshot.touch_selection->spans)
+            : std::span<const terminal_canvas_selection_span_t>{})
+    {}
+
+    Terminal_render_snapshot_row_content_view       rows;
+    Overlay_rows<Terminal_render_selection_span>    selection;
+    Overlay_rows<Terminal_render_search_match_span> search;
+    Overlay_rows<terminal_canvas_selection_span_t>   touch;
+};
 
 bool presentation_is_identity(
     const Terminal_render_snapshot& source,
@@ -114,7 +169,7 @@ std::shared_ptr<const Terminal_render_snapshot> make_presented_snapshot(
 
     // Availability first: a mapping that shows the native rows as they are
     // still needs every one of them.
-    const std::optional<std::vector<int>> logical_rows = resolved_logical_rows(*source, viewport);
+    auto logical_rows = resolved_logical_rows(*source, viewport);
     if (!logical_rows.has_value()) {
         return {};
     }
@@ -136,31 +191,56 @@ std::shared_ptr<const Terminal_render_snapshot> make_presented_snapshot(
         render_snapshot_visible_line_provenance_is_valid(*source) &&
         (!coverage || render_snapshot_visible_line_provenance_is_valid(*coverage));
 
-    auto displayed = std::make_shared<Terminal_render_snapshot>(*source);
-    displayed->grid_size.rows = rows;
-    displayed->viewport = viewport;
-    displayed->display_source = source;
-    displayed->display_row_logical_rows = *logical_rows;
-    displayed->row_coverage_snapshot.reset();
-    displayed->cells.clear();
-    displayed->visible_line_provenance.clear();
-    displayed->visible_row_images.clear();
-    displayed->selection_spans.clear();
-    displayed->search_match_spans.clear();
-    displayed->dirty_row_ranges = {{0, rows}};
+    // Keep publication-wide state. Row data comes from the resolved window
+    // below, so copying the native cells here would only discard them again.
+    auto displayed = std::make_shared<Terminal_render_snapshot>();
+    displayed->basis                       = source->basis;
+    displayed->purpose                     = source->purpose;
+    displayed->public_scroll_diagnostics   = source->public_scroll_diagnostics;
+    displayed->grid_size                   = {rows, source->grid_size.columns};
+    displayed->viewport                    = viewport;
+    displayed->color_state                 = source->color_state;
+    displayed->styles                      = source->styles;
+    displayed->hyperlinks                  = source->hyperlinks;
+    displayed->cursor                      = source->cursor;
+    displayed->ime_preedit                 = source->ime_preedit;
+    displayed->metadata                    = source->metadata;
+    displayed->modes                       = source->modes;
+    displayed->touch_selection             = source->touch_selection;
+    displayed->mouse_input                 = source->mouse_input;
+    displayed->native_content_bottom_row_exclusive = source->native_content_bottom_row_exclusive;
+    displayed->clear_page_start_row        = source->clear_page_start_row;
+    displayed->presentation_rows           = source->presentation_rows;
+    displayed->presentation_offset_from_tail = source->presentation_offset_from_tail;
+    displayed->uncovered_trailing_rows     = source->uncovered_trailing_rows;
+    displayed->frozen_basis                = source->frozen_basis;
+    displayed->display_source              = source;
+    displayed->display_row_logical_rows    = std::move(*logical_rows);
+    displayed->dirty_row_ranges            = {{0, rows}};
+
+    // A taller display can consume both bodies. Coverage can overlap native
+    // rows, so cap the reservation at the displayed grid.
+    const auto window_cells = static_cast<std::size_t>(rows) * static_cast<std::size_t>(source->grid_size.columns);
+    const auto extra_cells  = coverage && rows > source->grid_size.rows ? coverage->cells.size() : 0U;
+    displayed->cells.reserve(std::min(window_cells, source->cells.size() + extra_cells));
+    if (provenance_available) {
+        displayed->visible_line_provenance.reserve(static_cast<std::size_t>(rows));
+    }
     if (displayed->touch_selection) {
         displayed->touch_selection->presentation = terminal_touch_selection_presentation_t{
             .visible_rows = rows,
             .offset_from_tail = viewport.offset_from_tail,
         };
-        displayed->touch_selection->visible_rows.clear();
+        // A coverage interval can supply text without touch identities.
+        // Leave those slots empty so native targets stay at their drawn row.
+        displayed->touch_selection->visible_rows.assign(static_cast<std::size_t>(rows), {});
         displayed->touch_selection->spans.clear();
         displayed->touch_selection->start.visible = false;
         displayed->touch_selection->end.visible = false;
     }
 
-    const Terminal_render_snapshot_row_content_view native_rows(*source);
-    std::optional<Terminal_render_snapshot_row_content_view> coverage_rows;
+    Presentation_source native_rows(*source);
+    std::optional<Presentation_source> coverage_rows;
     const auto coverage_style_offset = static_cast<Terminal_style_id>(displayed->styles.size());
     std::map<Terminal_hyperlink_id, Terminal_hyperlink_id> coverage_hyperlinks;
     if (coverage) {
@@ -179,25 +259,22 @@ std::shared_ptr<const Terminal_render_snapshot> make_presented_snapshot(
 
     const int first_native_row = render_snapshot_first_visible_logical_row(*source);
     for (int row = 0; row < rows; ++row) {
-        const int logical_row = (*logical_rows)[static_cast<std::size_t>(row)];
+        const int logical_row = displayed->display_row_logical_rows[static_cast<std::size_t>(row)];
         if (logical_row < 0) {
             if (provenance_available) {
                 Terminal_render_line_provenance slot;
                 slot.logical_row = -1;
                 displayed->visible_line_provenance.push_back(slot);
             }
-            if (displayed->touch_selection) {
-                displayed->touch_selection->visible_rows.push_back({});
-            }
             continue;
         }
 
         const bool from_coverage = logical_row < first_native_row ||
             logical_row >= first_native_row + source->grid_size.rows - source->uncovered_trailing_rows;
-        const auto& row_source  = from_coverage ? *coverage : *source;
-        const int source_row    = logical_row - render_snapshot_first_visible_logical_row(row_source);
-        const auto cells = (from_coverage ? *coverage_rows : native_rows).row_at(source_row);
-        for (auto cell : cells) {
+        auto& content          = from_coverage ? *coverage_rows : native_rows;
+        const auto& row_source = content.rows.snapshot();
+        const int source_row   = logical_row - render_snapshot_first_visible_logical_row(row_source);
+        for (auto cell : content.rows.row_at(source_row)) {
             cell.position.row = row;
             if (from_coverage) {
                 cell.style_id += coverage_style_offset;
@@ -217,34 +294,20 @@ std::shared_ptr<const Terminal_render_snapshot> make_presented_snapshot(
                 row,
                 row_source.visible_row_images[static_cast<std::size_t>(source_row)]);
         }
-        for (auto span : row_source.selection_spans) {
-            if (span.row == source_row) {
-                span.row = row;
-                displayed->selection_spans.push_back(std::move(span));
-            }
-        }
-        for (auto span : row_source.search_match_spans) {
-            if (span.row == source_row) {
-                span.row = row;
-                displayed->search_match_spans.push_back(std::move(span));
-            }
-        }
+        content.selection.append_row(source_row, row, displayed->selection_spans);
+        content.search.append_row(source_row, row, displayed->search_match_spans);
         if (displayed->touch_selection && row_source.touch_selection) {
             auto& touch = *displayed->touch_selection;
             const auto& original = *row_source.touch_selection;
-            touch.visible_rows.push_back(original.visible_rows[static_cast<std::size_t>(source_row)]);
+            touch.visible_rows[static_cast<std::size_t>(row)] =
+                original.visible_rows[static_cast<std::size_t>(source_row)];
             if (original.start.visible && original.start.row == source_row) {
                 touch.start = {row, original.start.column, true};
             }
             if (original.end.visible && original.end.row == source_row) {
                 touch.end = {row, original.end.column, true};
             }
-            for (auto span : original.spans) {
-                if (span.row == source_row) {
-                    span.row = row;
-                    touch.spans.push_back(span);
-                }
-            }
+            content.touch.append_row(source_row, row, touch.spans);
         }
     }
 
