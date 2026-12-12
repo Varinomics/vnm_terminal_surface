@@ -5,6 +5,7 @@
 #include "vnm_terminal/internal/render_snapshot.h"
 #include "vnm_terminal/vnm_terminal_canvas.h"
 
+#include <QByteArray>
 #include <QGuiApplication>
 #include <QColor>
 #include <QImage>
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -136,6 +138,27 @@ bool test_projected_coverage_colors_and_optional_selector_admission()
     ok &= check(original->row_coverage->styles.front().foreground_rgba == 0xffffffffU &&
             original->row_coverage->styles[2].foreground_rgba == 0xffcdcd00U,
         "theme application leaves the shared source frame unchanged");
+
+    // The first display row comes from coverage. Its selection attachment
+    // is optional and cannot change the coordinates of the two native rows.
+    auto& selection = themed->selection.emplace();
+    selection.source               = {1U, terminal::Terminal_selection_buffer::PRIMARY_SCREEN, 1U, 2, 12};
+    selection.selection_generation = 1U;
+    selection.visible_rows         = {{101U, 1U, 0}, {102U, 1U, 0}};
+    for (bool unknown : {false, true}) {
+        if (unknown) {
+            ++themed->row_coverage->selection.emplace().record_version;
+        }
+        if (!check(canvas.set_canvas_frame(themed), "coverage text remains available without selection metadata")) {
+            return false;
+        }
+        const auto shown = internal::VNM_TerminalCanvas_render_bridge::render_snapshot(canvas);
+        ok &= check(shown && shown->touch_selection &&
+                shown->touch_selection->visible_rows == std::vector<terminal::terminal_selection_row_t>{
+                    {}, {101U, 1U, 0}, {102U, 1U, 0}},
+            "absent or unknown coverage selection leaves only that row without a touch identity");
+    }
+
     for (bool unknown : {false, true}) {
         auto legacy = std::make_shared<terminal::Terminal_canvas_frame>(*original);
         if (unknown) {
@@ -231,10 +254,35 @@ bool test_frame_contract_and_text_bounds()
 
     exact_frame_text.push_back(QStringLiteral("x"));
     ok &= check(
-        !canvas.set_canvas_frame(make_text_frame(14U, std::move(exact_frame_text))),
+        !canvas.set_canvas_frame(make_text_frame(14U, exact_frame_text)),
         "aggregate UTF-8 byte limit plus one is rejected");
     ok &= check(canvas.frame_sequence() == 13U,
         "aggregate text rejection preserves the prior accepted frame");
+
+    // Replace two-byte code units with two copies of a mixed string so
+    // Qt's replacement count determines the exact limit in both bodies.
+    const QString mixed = QStringLiteral("e\u0301\U0001f600") + QChar(0xd800U);
+    exact_frame_text.pop_back();
+    exact_frame_text.back().chop(mixed.toUtf8().size());
+    exact_frame_text.push_back(mixed);
+    exact_frame_text.push_back(mixed);
+    auto bounded = make_text_frame(15U, std::move(exact_frame_text));
+    auto& coverage = bounded->row_coverage.emplace();
+    coverage.rows   = bounded->rows;
+    coverage.styles = bounded->styles;
+    coverage.cells  = bounded->cells;
+    bounded->presentation.emplace();
+    bounded->presentation->covered_rows = bounded->rows;
+    ok &= check(canvas.set_canvas_frame(bounded),
+        "native and coverage text retain Qt's exact replacement count at the byte limit");
+    coverage.cells.back().text += QLatin1Char('x');
+    ok &= check(!canvas.set_canvas_frame(bounded), "coverage rejects a single excess UTF-8 byte");
+    coverage.cells.back().text = mixed;
+    coverage.cells.front().display_width = 2;
+    ok &= check(!canvas.set_canvas_frame(bounded), "coverage rejects a cell overlapping a wide continuation");
+    bounded->row_coverage.reset();
+    bounded->cells.front().display_width = 2;
+    ok &= check(!canvas.set_canvas_frame(bounded), "native rows reject an overlapping wide continuation");
 
     ok &= check(canvas.set_canvas_frame({}), "null frame clears the canvas");
     ok &= check(canvas.rows() == 0 && canvas.columns() == 0,

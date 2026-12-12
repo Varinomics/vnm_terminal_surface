@@ -271,6 +271,49 @@ struct Terminal_canvas_cell
     bool operator==(const Terminal_canvas_cell&) const = default;
 };
 
+namespace internal {
+
+// Native frames retain Qt's replacement count for malformed UTF-16. Wire
+// readers with a stricter policy can reject it via terminal_canvas_text_utf8_size.
+inline qsizetype canvas_text_bytes(const QString& text)
+{
+    const auto bytes = terminal_canvas_text_utf8_size(text);
+    return bytes ? *bytes : text.toUtf8().size();
+}
+
+// Both callers bound the grid first. Ordered, nonoverlapping cells therefore
+// fit the same grid budget when expanded into wide-cell continuations.
+inline bool canvas_cells_are_valid(
+    std::span<const Terminal_canvas_cell> cells,
+    int                                   rows,
+    int                                   columns,
+    std::size_t                           style_count)
+{
+    int previous_row     = -1;
+    int previous_end     =  0;
+    qsizetype text_bytes =  0;
+    for (const auto& cell : cells) {
+        if (cell.row < 0 || cell.row >= rows || cell.row < previous_row ||
+            cell.column < 0 || cell.display_width < 1 ||
+            cell.display_width > columns || cell.column > columns - cell.display_width ||
+            (cell.row == previous_row && cell.column < previous_end) ||
+            cell.style_index >= style_count ||
+            cell.text.size() > k_terminal_canvas_max_cell_text_utf16_code_units)
+        {
+            return false;
+        }
+        text_bytes += canvas_text_bytes(cell.text);
+        if (text_bytes > k_terminal_canvas_max_frame_text_utf8_bytes) {
+            return false;
+        }
+        previous_row = cell.row;
+        previous_end = cell.column + cell.display_width;
+    }
+    return true;
+}
+
+} // namespace internal
+
 struct Terminal_canvas_cursor
 {
     int                          row           = 0;
@@ -461,27 +504,8 @@ inline bool terminal_canvas_row_coverage_is_valid(
             return false;
         }
     }
-    int previous_row = -1;
-    int previous_end = 0;
-    qsizetype text_bytes = 0;
-    for (const auto& cell : coverage.cells) {
-        if (cell.row < 0 || cell.row >= coverage.rows || cell.row < previous_row ||
-            cell.column < 0 || cell.display_width < 1 ||
-            cell.display_width > frame_columns || cell.column > frame_columns - cell.display_width ||
-            (cell.row == previous_row && cell.column < previous_end) ||
-            cell.style_index >= coverage.styles.size() ||
-            cell.text.size() > k_terminal_canvas_max_cell_text_utf16_code_units)
-        {
-            return false;
-        }
-        text_bytes += cell.text.toUtf8().size();
-        if (text_bytes > k_terminal_canvas_max_frame_text_utf8_bytes) {
-            return false;
-        }
-        previous_row = cell.row;
-        previous_end = cell.column + cell.display_width;
-    }
-    return (!coverage.images || terminal_canvas_images_are_valid(*coverage.images, coverage.rows)) &&
+    return internal::canvas_cells_are_valid(coverage.cells, coverage.rows, frame_columns, coverage.styles.size()) &&
+        (!coverage.images || terminal_canvas_images_are_valid(*coverage.images, coverage.rows)) &&
         (!coverage.selection || terminal_canvas_selection_is_valid(
             *coverage.selection, coverage.rows, frame_columns, frame_rows));
 }

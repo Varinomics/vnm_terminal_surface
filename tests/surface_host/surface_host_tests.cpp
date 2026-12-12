@@ -8183,6 +8183,60 @@ bool test_shell_redraw_zoom_keeps_prompt_in_place(
 }
 #endif
 
+bool test_wheel_burst_before_paint(QGuiApplication& app)
+{
+    using Policy = VNM_TerminalSurface::Wheel_event_policy;
+    using Bridge = term::VNM_TerminalSurface_render_bridge;
+
+    Surface_fixture fixture;
+    auto& surface = fixture.surface;
+    surface.set_cursor_blink_enabled(false);
+    surface.set_scrollback_limit(200);
+    pump_events(app);
+
+    auto backend = std::make_unique<Scripted_backend>();
+    backend->outputs_during_start = {numbered_scroll_lines(80)};
+    bool started = false;
+    auto* output = start_surface_with_backend(
+        surface, std::move(backend), {QStringLiteral("scripted-terminal")}, &started);
+    const auto tail = committed_display_frame(app, fixture.window, surface);
+    if (!check(started && tail && tail->viewport.offset_from_tail == 0 &&
+            surface.scrollback_rows() >= 12, "wheel burst starts at a painted tail with scrollback"))
+    {
+        return false;
+    }
+
+    bool ok = true;
+    const auto writes = output->writes.size();
+    for (int step = 1; step <= 4; ++step) {
+        ok &= send_wheel_event(surface, Qt::NoModifier, 120, true,
+            "each wheel notch moves the viewport before the next paint");
+        ok &= check(surface.viewport_offset_from_tail() == 3 * step,
+            "successive notches accumulate three rows each");
+    }
+    ok &= check(Bridge::qsg_atlas_frame(surface).rendered_snapshot == tail,
+        "the burst precedes the replacement draw");
+    ok &= send_wheel_event(surface, Qt::NoModifier, -360, true, "wheel reverses before paint");
+    ok &= check(surface.viewport_offset_from_tail() == 3, "three reverse notches leave three rows");
+    ok &= send_wheel_event(surface, Qt::NoModifier, -240, true, "a partial move reaches the tail");
+    ok &= check(surface.viewport_offset_from_tail() == 0, "reverse movement clamps at the tail");
+    ok &= send_wheel_event(surface, Qt::NoModifier, -120, false, "the tail consumes no further movement");
+
+    output->emit_output(QByteArrayLiteral("\x1b[?1000;1006h"));
+    Bridge::drain_backend_callback_events(surface);
+    const auto tracked = committed_display_frame(app, fixture.window, surface);
+    ok &= check(tracked && tracked->modes.sgr_mouse_encoding, "the terminal enables SGR mouse reporting");
+    surface.set_wheel_event_policy(Policy::LOCAL_SCROLLBACK_FIRST);
+    ok &= send_wheel_event(surface, Qt::NoModifier, 120, true, "local scrolling precedes mouse reporting");
+    ok &= send_wheel_event(surface, Qt::NoModifier, 120, true, "local scrolling continues before paint");
+    ok &= check(surface.viewport_offset_from_tail() == 6, "local-first notches accumulate");
+    output->emit_output(QByteArrayLiteral("\x1b[?1049h"));
+    ok &= send_wheel_event(surface, Qt::NoModifier, 120, false,
+        "an unpainted alternate screen cannot continue the primary wheel scroll");
+    ok &= check(output->writes.size() == writes, "local scrolling sends no application input");
+    return ok;
+}
+
 bool test_input_before_mapping_change_is_painted(QGuiApplication& app)
 {
     // A pointer gesture addresses the frame the user saw. When output changes
@@ -23711,6 +23765,7 @@ int main(int argc, char** argv)
     if (app.arguments().contains(QStringLiteral("--presentation-input-lease-only"))) {
         bool ok = test_input_before_mapping_change_is_painted(app);
         ok &= test_input_before_paint_addresses_the_committed_frame(app);
+        ok &= test_wheel_burst_before_paint(app);
         return ok ? 0 : 1;
     }
     if (app.arguments().contains(QStringLiteral("--async-resize-metadata-only"))) {

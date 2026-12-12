@@ -8602,6 +8602,12 @@ void Qsg_atlas_recorder::record_render(
     }
 }
 
+Qsg_atlas_input_frame Qsg_atlas_recorder::input_frame() const
+{
+    const std::lock_guard<std::mutex> lock(m_mutex);
+    return {m_report.rendered_snapshot, m_report.rendered_touch_cell_metrics};
+}
+
 Qsg_atlas_frame_report Qsg_atlas_recorder::snapshot() const
 {
     const std::lock_guard<std::mutex> lock(m_mutex);

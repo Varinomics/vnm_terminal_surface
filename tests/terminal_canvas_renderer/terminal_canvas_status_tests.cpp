@@ -1,5 +1,6 @@
 #include "helpers/test_check.h"
 #include "vnm_terminal/internal/qsg_atlas_renderer.h"
+#include "vnm_terminal/internal/render_snapshot.h"
 #include "vnm_terminal/internal/vnm_terminal_canvas_render_bridge.h"
 #include "vnm_terminal/terminal_canvas_frame.h"
 #include "vnm_terminal/vnm_terminal_canvas.h"
@@ -227,6 +228,56 @@ bool test_pending_notification_survives_receiver_retirement()
         "a recorder retained by a render node cannot call or update a destroyed canvas");
 }
 
+bool test_resize_preserves_admission_and_rendered_identity()
+{
+    VNM_TerminalCanvas canvas;
+    auto source = make_frame(311U);
+    source->cells.push_back({1, 0, 1, 0U, QStringLiteral("B")});
+    source->content_extent.emplace();
+    source->content_extent->content_bottom_row_exclusive = 2;
+    source->content_extent->scrollback_rows              = 1;
+    auto& presentation = source->presentation.emplace();
+    presentation.policy                    = vnm_terminal::Terminal_canvas_presentation_policy::CONTENT_TAIL;
+    presentation.content_end_row_exclusive = 3;
+    presentation.covered_rows              = 2;
+    presentation.visible_rows              = 2;
+    presentation.logical_cursor_visible    = false;
+    if (!check(canvas.set_canvas_frame(source), "a native two-row window is admitted")) {
+        return false;
+    }
+
+    const auto recorder = std::const_pointer_cast<renderer::Qsg_atlas_recorder>(
+        renderer::VNM_TerminalCanvas_render_bridge::qsg_atlas_recorder(canvas));
+    const auto initial = capture(canvas, 1U);
+    prepare(*recorder, initial);
+    recorder->record_render(initial, 200U, {}, true);
+    deliver(canvas);
+    bool ok = check(canvas.render_ready() && canvas.rendered_frame_generation() == initial.canvas_frame_generation,
+        "the initial window is acknowledged");
+
+    source->cells.clear();
+    canvas.set_presentation_rows(3);
+    ok &= check(canvas.rows() == 2 && canvas.frame_generation() == initial.canvas_frame_generation &&
+            canvas.rendered_frame_generation() == initial.canvas_frame_generation &&
+            canvas.rendered_frame_sequence() == 311U && canvas.rendered_publication_generation() == 311U,
+        "a request extending beyond available history preserves the installation and its acknowledgement");
+
+    canvas.set_presentation_rows(1);
+    const auto smaller = capture(canvas, 1U);
+    ok &= check(canvas.rows() == 1 && smaller.snapshot && smaller.snapshot->cells.size() == 1U &&
+            smaller.snapshot->cells.front().text == QStringLiteral("B") &&
+            smaller.canvas_frame_generation != initial.canvas_frame_generation &&
+            canvas.rendered_frame_generation() == initial.canvas_frame_generation,
+        "the new display uses admitted rows and awaits its own render acknowledgement");
+    canvas.set_presentation_rows(0);
+    const auto restored = capture(canvas, 1U);
+    ok &= check(canvas.rows() == 2 && restored.snapshot && restored.snapshot->cells.size() == 2U &&
+            restored.snapshot->cells.front().text == QStringLiteral("A") &&
+            restored.snapshot->cells.back().text == QStringLiteral("B"),
+        "returning to native height restores rows cropped from the last display");
+    return ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -236,6 +287,7 @@ int main(int argc, char** argv)
     ok &= test_idle_canvas_has_no_periodic_status_work();
     ok &= test_burst_coalescing_and_rearm();
     ok &= test_canvas_failure_recovery_and_ownership();
+    ok &= test_resize_preserves_admission_and_rendered_identity();
     ok &= test_pending_notification_survives_receiver_retirement();
     return ok ? 0 : 1;
 }

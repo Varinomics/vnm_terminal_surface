@@ -408,6 +408,70 @@ bool test_active_reset_preserves_retained_matches_with_history_changes()
     return ok;
 }
 
+bool test_history_refresh_tracks_line_fragments_and_evicted_anchors()
+{
+    term::Terminal_search_controller search;
+    term::Terminal_search_source_update source;
+    source.identity.grid_size           = {1, 20};
+    source.identity.active_buffer_epoch = 1U;
+    source.revision                     = 1U;
+    source.end_retained_ordinal         = 3U;
+    source.reset_retained_rows          = true;
+    source.reset_active_rows            = true;
+    source.retained_rows = {
+        retained_search_test_row(1U, 0U, u"aa"),
+        retained_search_test_row(2U, 1U, u"a"),
+        retained_search_test_row(3U, 2U, u"a"),
+    };
+    source.active_rows = {search_test_row(3U, 0, u"aa")};
+    search.update_source(source);
+    search.set_query(QStringLiteral("a"), 3);
+    bool ok = check(search.wait_for_completion_for_testing(std::chrono::seconds(5)),
+        "search completes on an active continuation of a retained line");
+    const auto anchor = search.current_match();
+
+    source.reset_retained_rows    = false;
+    source.revision               = 2U;
+    source.first_retained_ordinal = 1U;
+    source.end_retained_ordinal   = 4U;
+    source.retained_rows = {retained_search_test_row(3U, 3U, u"aa")};
+    source.active_rows   = {search_test_row(4U, 0, u"-")};
+    search.update_source(source);
+    ok &= check(search.wait_for_completion_for_testing(std::chrono::seconds(5)),
+        "the active continuation scrolls into retained history");
+    auto current = search.current_match();
+    ok &= check(anchor && current && current->identity == anchor->identity &&
+        current->identity.match_ordinal_in_retained_line == 1 && current->public_row == 2 &&
+        search.result_state().current_match == 3 && search.result_state().match_count == 4,
+        "the retired fragment retains its match after two earlier matches are evicted");
+
+    ok &= check(search.select_previous() && search.select_previous(),
+        "select the oldest retained match");
+    source.revision               = 3U;
+    source.first_retained_ordinal = 2U;
+    source.retained_rows.clear();
+    search.update_source(source);
+    ok &= check(search.wait_for_completion_for_testing(std::chrono::seconds(5)),
+        "the oldest retained match is evicted");
+    current = search.current_match();
+    ok &= check(current && current->identity.history_handle.row_sequence == 3U &&
+        current->public_row == 0 && search.result_state().current_match == 1,
+        "the first surviving match at the prior public row becomes current");
+
+    ok &= check(search.select_previous(), "select the final match in the retained line");
+    source.revision               = 4U;
+    source.first_retained_ordinal = 3U;
+    search.update_source(source);
+    ok &= check(search.wait_for_completion_for_testing(std::chrono::seconds(5)),
+        "eviction removes the first matching fragment of the retained line");
+    current = search.current_match();
+    ok &= check(current && current->identity.match_ordinal_in_retained_line == 0 &&
+        current->public_row == 0 && current->first_column == 0 &&
+        search.result_state().current_match == 1 && search.result_state().match_count == 2,
+        "the lost ordinal wraps to the first match of the remaining fragment");
+    return ok;
+}
+
 bool test_active_reset_keeps_structural_search_invalidation()
 {
     term::Terminal_search_controller search;
@@ -707,6 +771,7 @@ int main()
     ok &= test_case_mode_rescans_and_preserves_unicode_cell_spans();
     ok &= test_active_search_refresh_preserves_retained_prefix_and_navigation();
     ok &= test_active_reset_preserves_retained_matches_with_history_changes();
+    ok &= test_history_refresh_tracks_line_fragments_and_evicted_anchors();
     ok &= test_active_reset_keeps_structural_search_invalidation();
     ok &= test_search_row_text_matches_published_snapshot_rows();
     ok &= test_retained_history_ordinal_range_tracks_appends_and_evictions();

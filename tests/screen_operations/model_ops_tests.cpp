@@ -3914,6 +3914,57 @@ bool test_scroll_up_down_sequences()
     return ok;
 }
 
+bool test_counted_scroll_preserves_row_identity_and_history()
+{
+    const QByteArray first_uri  = QByteArrayLiteral("https://one.example/");
+    const QByteArray second_uri = QByteArrayLiteral("https://two.example/");
+    const QByteArray setup = visible_row_write_stream({
+        QByteArrayLiteral("first"),
+        styled_hyperlink_row_bytes(QByteArrayLiteral("second"), first_uri),
+        styled_hyperlink_row_bytes(QByteArrayLiteral("third"),  second_uri),
+        QByteArrayLiteral("fourth"),
+        QByteArrayLiteral("fifth"),
+        QByteArrayLiteral("sixth"),
+        QByteArrayLiteral("seventh"),
+        QByteArrayLiteral("outside"),
+    }, false) + QByteArrayLiteral("\x1b[1;7r");
+
+    bool ok = true;
+    for (const char operation : {'S', 'T'}) {
+        for (const int count : {3, 9}) {
+            auto counted = make_model(8, 10, 2);
+            auto stepped = make_model(8, 10, 2);
+            counted.ingest(setup);
+            stepped.ingest(setup);
+
+            const auto result = counted.ingest(
+                QByteArrayLiteral("\x1b[") + QByteArray::number(count) + operation);
+            const auto reference = stepped.ingest(
+                (QByteArrayLiteral("\x1b[") + operation).repeated(std::min(count, 7)));
+            ok &= check(primary_backing_model_summaries_equal(
+                    primary_backing_model_summary(counted),
+                    primary_backing_model_summary(stepped)),
+                "counted scrolling preserves row order and fresh identities up to the region height");
+            ok &= check(result.dirty_rows              == reference.dirty_rows              &&
+                        result.evicted_scrollback_rows == reference.evicted_scrollback_rows &&
+                        result.viewport_changed        == reference.viewport_changed,
+                "counted scrolling preserves damage and row-limit eviction");
+
+            if (operation == 'S' && count == 3) {
+                const auto snapshot = counted.render_snapshot(request_for_model(counted, 33U, 2));
+                ok &= check(snapshot_row_text(snapshot, 0) == QStringLiteral("second") &&
+                            snapshot_row_text(snapshot, 1) == QStringLiteral("third")  &&
+                            snapshot_has_hyperlink_uri(snapshot, first_uri)           &&
+                            snapshot_has_hyperlink_uri(snapshot, second_uri),
+                    "SU retires each row with its links in order even when the first row is evicted");
+                ok &= check_cell_background_palette(snapshot, 0, 0, 3U, "SU retains the first style");
+                ok &= check_cell_background_palette(snapshot, 1, 0, 3U, "SU retains the second style");
+            }
+        }
+    }
+    return ok;
+}
+
 bool test_scroll_sequences_preserve_pending_wrap()
 {
     bool ok = true;
@@ -5523,6 +5574,7 @@ bool test_replies_and_cursor_save_restore()
         std::vector<term::terminal_screen_model_text_area_resize_request_t> requests;
         std::vector<char> events;
     } resize_stream;
+    term::terminal_screen_model_trailing_changes_t trailing;
     const term::terminal_screen_model_resize_transition_sink_t resize_transition_sink{
         &resize_stream,
         [](void* context, const term::terminal_screen_model_resize_transition_t& transition) {
@@ -5531,7 +5583,7 @@ bool test_replies_and_cursor_save_restore()
             capture.events.push_back('C');
         },
         73U,
-        nullptr,
+        &trailing,
         [](void* context,
             const term::terminal_screen_model_text_area_resize_request_t& request)
         {
@@ -5611,6 +5663,20 @@ bool test_replies_and_cursor_save_restore()
             resize_stream.requests[1].model_grid_changed &&
             resize_stream.events == std::vector<char>{'R', 'C', 'R'},
         "same-grid request is consumed before a later changed-grid checkpoint in one ingest");
+
+    resize_stream.transitions.clear();
+    result = checkpoint_model.ingest(
+        QByteArrayLiteral("\x1b[?2026hbefore\x1b[8;5;20tafter"), &resize_transition_sink);
+    ok &= check(resize_stream.transitions.size() == 1U &&
+            resize_stream.transitions.front().result.terminal_content_changed &&
+            resize_stream.transitions.front().result.grid_reflow_changed &&
+            !resize_stream.transitions.front().result.dirty_rows_have_stable_mutation_identity,
+        "the resize checkpoint includes synchronized mutations before the transition");
+    ok &= check(result.dirty_rows.empty() && trailing.terminal_content_changed &&
+            !trailing.grid_reflow_changed && !trailing.mode_state_changed,
+        "mutations after resize remain hidden and are reported separately from the checkpoint");
+    result = checkpoint_model.ingest(QByteArrayLiteral("\x1b[?2026l"), &resize_transition_sink);
+    ok &= dirty_rows_equal(result, row_range(5), "release publishes the resized region");
 
     result  = model.ingest(QByteArrayLiteral("\x1b[8;4097;9t"));
     ok     &= check(diagnostic_count(result) == 1,
@@ -7014,6 +7080,7 @@ int main()
     ok &= test_scroll_region_history_insert_after_reverse_index();
     ok &= test_scroll_region_zero_bottom_defaults_to_screen_bottom();
     ok &= test_scroll_up_down_sequences();
+    ok &= test_counted_scroll_preserves_row_identity_and_history();
     ok &= test_scroll_sequences_preserve_pending_wrap();
     ok &= test_blank_fill_operations_use_current_style();
     ok &= test_insert_delete_lines_cells_and_tabs();

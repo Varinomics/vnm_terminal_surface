@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <utility>
 
 namespace term = vnm_terminal::internal;
@@ -145,23 +146,26 @@ term::Terminal_presentation_policy internal_presentation_policy(
 }
 
 const vnm_terminal::Terminal_canvas_images* supported_images(
-    const vnm_terminal::Terminal_canvas_frame& frame)
+    const std::optional<vnm_terminal::Terminal_canvas_images>& images)
 {
-    if (!frame.images ||
-        frame.images->record_version != vnm_terminal::k_terminal_canvas_images_version ||
-        frame.images->status != vnm_terminal::Terminal_canvas_images_status::AVAILABLE)
+    if (!images ||
+        images->record_version != vnm_terminal::k_terminal_canvas_images_version ||
+        images->status != vnm_terminal::Terminal_canvas_images_status::AVAILABLE)
     {
         return nullptr;
     }
-    return &*frame.images;
+    return &*images;
 }
 
-std::shared_ptr<const term::Terminal_render_snapshot> materialize_snapshot(
-    const vnm_terminal::Terminal_canvas_frame& frame)
+template <typename Rows>
+std::shared_ptr<term::Terminal_render_snapshot> materialize_rows(
+    const vnm_terminal::Terminal_canvas_frame& frame,
+    const Rows&                                content,
+    int                                        offset_from_tail)
 {
     auto snapshot = std::make_shared<term::Terminal_render_snapshot>();
-    snapshot->grid_size             = {frame.rows, frame.columns};
-    snapshot->viewport.visible_rows = frame.rows;
+    snapshot->grid_size             = {content.rows, frame.columns};
+    snapshot->viewport.visible_rows = content.rows;
     snapshot->viewport.follow_tail  = true;
     if (const vnm_terminal::terminal_canvas_content_extent_t* const extent =
             supported_content_extent(&frame))
@@ -172,8 +176,8 @@ std::shared_ptr<const term::Terminal_render_snapshot> materialize_snapshot(
             ? term::Terminal_buffer_id::ALTERNATE
             : term::Terminal_buffer_id::PRIMARY;
         snapshot->viewport.scrollback_rows  = extent->scrollback_rows;
-        snapshot->viewport.offset_from_tail = extent->offset_from_tail;
-        snapshot->viewport.follow_tail      = extent->offset_from_tail == 0;
+        snapshot->viewport.offset_from_tail = offset_from_tail;
+        snapshot->viewport.follow_tail      = offset_from_tail == 0;
     }
     snapshot->color_state.default_foreground_rgba = frame.default_foreground_rgba;
     snapshot->color_state.default_background_rgba = frame.default_background_rgba;
@@ -186,12 +190,12 @@ std::shared_ptr<const term::Terminal_render_snapshot> materialize_snapshot(
     snapshot->cursor.shape         = internal_cursor_shape(frame.cursor.shape);
     snapshot->cursor.visible       = frame.cursor.visible;
     snapshot->cursor.blink_enabled = frame.cursor.blink_enabled;
-    snapshot->dirty_row_ranges.push_back({0, frame.rows});
+    snapshot->dirty_row_ranges.push_back({0, content.rows});
 
-    snapshot->styles.reserve(frame.styles.size());
+    snapshot->styles.reserve(content.styles.size());
     snapshot->styles.push_back(term::make_default_terminal_text_style());
-    for (std::size_t index = 1U; index < frame.styles.size(); ++index) {
-        const vnm_terminal::Terminal_canvas_style& style = frame.styles[index];
+    for (std::size_t index = 1U; index < content.styles.size(); ++index) {
+        const vnm_terminal::Terminal_canvas_style& style = content.styles[index];
         snapshot->styles.push_back({
             term::make_rgb_terminal_color_ref(style.foreground_rgba),
             term::make_rgb_terminal_color_ref(style.background_rgba),
@@ -200,12 +204,12 @@ std::shared_ptr<const term::Terminal_render_snapshot> materialize_snapshot(
     }
 
     std::size_t materialized_cell_count = 0U;
-    for (const vnm_terminal::Terminal_canvas_cell& cell : frame.cells) {
+    for (const vnm_terminal::Terminal_canvas_cell& cell : content.cells) {
         materialized_cell_count += static_cast<std::size_t>(cell.display_width);
     }
 
     snapshot->cells.reserve(materialized_cell_count);
-    for (const vnm_terminal::Terminal_canvas_cell& source_cell : frame.cells) {
+    for (const vnm_terminal::Terminal_canvas_cell& source_cell : content.cells) {
         term::Terminal_render_cell base_cell;
         base_cell.position = {source_cell.row, source_cell.column};
         base_cell.text     = term::Terminal_render_cell_text::from_source_cell(
@@ -231,7 +235,7 @@ std::shared_ptr<const term::Terminal_render_snapshot> materialize_snapshot(
         }
     }
 
-    if (const auto* images = supported_images(frame)) {
+    if (const auto* images = supported_images(content.images)) {
         for (const auto& slice : images->rows) {
             // Sender revisions can collide across sessions and processes. The
             // receiver's immutable QImage identity keys the actual local texels.
@@ -249,14 +253,16 @@ std::shared_ptr<const term::Terminal_render_snapshot> materialize_snapshot(
 
     snapshot->mouse_input = frame.mouse_input;
 
-    if (frame.selection &&
-        frame.selection->record_version == vnm_terminal::k_terminal_canvas_selection_version)
+    if (content.selection &&
+        content.selection->record_version == vnm_terminal::k_terminal_canvas_selection_version)
     {
-        snapshot->touch_selection = frame.selection;
+        snapshot->touch_selection = content.selection;
         snapshot->touch_selection->presentation.reset();
-        const auto& selection = *frame.selection;
+        const auto& selection = *content.selection;
         const int first_row = snapshot->viewport.scrollback_rows - snapshot->viewport.offset_from_tail;
-        for (int row = 0; row < frame.rows; ++row) {
+        snapshot->visible_line_provenance.reserve(selection.visible_rows.size());
+        snapshot->selection_spans.reserve(selection.spans.size());
+        for (int row = 0; row < content.rows; ++row) {
             const auto& source = selection.visible_rows[(std::size_t)row];
             snapshot->visible_line_provenance.push_back({
                 first_row + row, source.retained_line_id, source.content_generation});
@@ -271,6 +277,14 @@ std::shared_ptr<const term::Terminal_render_snapshot> materialize_snapshot(
         }
     }
 
+    return snapshot;
+}
+
+std::shared_ptr<const term::Terminal_render_snapshot> materialize_snapshot(
+    const vnm_terminal::Terminal_canvas_frame& frame)
+{
+    const auto* extent = supported_content_extent(&frame);
+    auto snapshot = materialize_rows(frame, frame, extent ? extent->offset_from_tail : 0);
     if (const auto* presentation = supported_presentation(frame)) {
         snapshot->viewport.presentation = {
             internal_presentation_policy(presentation->policy),
@@ -290,20 +304,10 @@ std::shared_ptr<const term::Terminal_render_snapshot> materialize_snapshot(
             frame.row_coverage->status == vnm_terminal::Terminal_canvas_row_coverage_status::AVAILABLE)
         {
             const auto& coverage = *frame.row_coverage;
-            vnm_terminal::Terminal_canvas_frame coverage_frame = frame;
-            coverage_frame.rows             = coverage.rows;
-            coverage_frame.styles           = coverage.styles;
-            coverage_frame.color_references = coverage.color_references;
-            coverage_frame.cells            = coverage.cells;
-            coverage_frame.images           = coverage.images;
-            coverage_frame.selection        = coverage.selection;
-            coverage_frame.wide_styles      = coverage.wide_styles;
-            coverage_frame.cursor.visible   = false;
-            coverage_frame.row_coverage.reset();
-            coverage_frame.presentation.reset();
-            coverage_frame.content_extent->offset_from_tail =
-                snapshot->viewport.scrollback_rows - coverage.first_logical_row;
-            snapshot->row_coverage_snapshot = materialize_snapshot(coverage_frame);
+            const int offset = snapshot->viewport.scrollback_rows - coverage.first_logical_row;
+            auto interval = materialize_rows(frame, coverage, offset);
+            interval->cursor.visible = false;
+            snapshot->row_coverage_snapshot = std::move(interval);
         }
     }
     return snapshot;
@@ -355,48 +359,8 @@ bool canvas_frame_is_valid(const vnm_terminal::Terminal_canvas_frame& frame)
         }
     }
 
-    std::size_t materialized_cell_count = 0U;
-    std::size_t frame_text_utf8_bytes   = 0U;
-    int         previous_row            = -1;
-    int         previous_end_column     = 0;
-    for (const vnm_terminal::Terminal_canvas_cell& cell : frame.cells) {
-        if (cell.row < 0 || cell.row >= frame.rows ||
-            cell.column < 0 || cell.column >= frame.columns ||
-            cell.display_width <= 0 ||
-            cell.display_width > frame.columns - cell.column ||
-            static_cast<std::size_t>(cell.style_index) >= frame.styles.size() ||
-            materialized_cell_count >
-                vnm_terminal::k_terminal_canvas_max_cells -
-                    static_cast<std::size_t>(cell.display_width))
-        {
-            return false;
-        }
-
-        if (previous_row > cell.row ||
-            (previous_row == cell.row && previous_end_column > cell.column))
-        {
-            return false;
-        }
-
-        if (cell.text.size() >
-            vnm_terminal::k_terminal_canvas_max_cell_text_utf16_code_units)
-        {
-            return false;
-        }
-        const std::size_t cell_text_utf8_bytes =
-            static_cast<std::size_t>(cell.text.toUtf8().size());
-        if (cell_text_utf8_bytes >
-            static_cast<std::size_t>(
-                vnm_terminal::k_terminal_canvas_max_frame_text_utf8_bytes) -
-                frame_text_utf8_bytes)
-        {
-            return false;
-        }
-
-        materialized_cell_count += static_cast<std::size_t>(cell.display_width);
-        frame_text_utf8_bytes   += cell_text_utf8_bytes;
-        previous_row            = cell.row;
-        previous_end_column     = cell.column + cell.display_width;
+    if (!term::canvas_cells_are_valid(frame.cells, frame.rows, frame.columns, frame.styles.size())) {
+        return false;
     }
 
     if (frame.cursor.visible &&
@@ -679,8 +643,12 @@ void VNM_TerminalCanvas::set_presentation_rows(int rows)
         return;
     }
     m_presentation_rows = rows;
-    if (m_private->frame) {
-        (void)set_canvas_frame(m_private->frame);
+    if (m_private->frame && thread() == QThread::currentThread()) {
+        // A projection retains its complete admitted source, including rows
+        // outside the consumer's previous window.
+        const auto& snapshot = m_private->snapshot;
+        (void)install_presentation(
+            m_private->frame, snapshot->display_source ? snapshot->display_source : snapshot);
     }
     emit presentation_rows_changed();
 }
@@ -708,7 +676,7 @@ int VNM_TerminalCanvas::content_bottom_row_exclusive() const
         return 0;
     }
     int bottom = extent->content_bottom_row_exclusive;
-    if (const auto* images = supported_images(*m_private->frame)) {
+    if (const auto* images = supported_images(m_private->frame->images)) {
         for (const auto& slice : images->rows) {
             if (slice.first_column < m_private->frame->columns) {
                 bottom = std::max(bottom, slice.row + 1);
@@ -934,14 +902,21 @@ bool VNM_TerminalCanvas::set_canvas_frame(
     {
         return false;
     }
+    return install_presentation(std::move(owned_frame), native_snapshot);
+}
+
+bool VNM_TerminalCanvas::install_presentation(
+    std::shared_ptr<const vnm_terminal::Terminal_canvas_frame> frame,
+    std::shared_ptr<const term::Terminal_render_snapshot>      native_snapshot)
+{
     // The receiver presents the frame through the same producer as the
     // sender; a live frame that lacks a requested row is invalid.
-    const auto* presentation = supported_presentation(*owned_frame);
+    const auto* presentation = supported_presentation(*frame);
     const bool present_content_tail = presentation != nullptr && presentation->policy ==
         vnm_terminal::Terminal_canvas_presentation_policy::CONTENT_TAIL;
     const int display_rows = present_content_tail && m_presentation_rows > 0
-        ? m_presentation_rows : owned_frame->rows;
-    if (!vnm_terminal::terminal_canvas_grid_fits_cell_budget(display_rows, owned_frame->columns)) {
+        ? m_presentation_rows : frame->rows;
+    if (!vnm_terminal::terminal_canvas_grid_fits_cell_budget(display_rows, frame->columns)) {
         return false;
     }
     const std::shared_ptr<const term::Terminal_render_snapshot> snapshot =
@@ -958,7 +933,7 @@ bool VNM_TerminalCanvas::set_canvas_frame(
     if (m_private->canvas_frame_generation == 0U) {
         m_private->canvas_frame_generation = 1U;
     }
-    m_private->frame    = owned_frame;
+    m_private->frame    = std::move(frame);
     m_private->snapshot = snapshot;
     const bool error_changed = !m_private->render_error.isEmpty();
     m_private->render_error.clear();

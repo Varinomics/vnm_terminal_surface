@@ -13,6 +13,7 @@ class QTouchEvent;
 namespace vnm_terminal::internal {
 class VNM_TerminalCanvas_render_bridge;
 class Terminal_touch_controller;
+struct Terminal_render_snapshot;
 }
 
 class VNM_TerminalCanvas : public QQuickItem
@@ -167,6 +168,9 @@ protected:
 private:
     friend class vnm_terminal::internal::VNM_TerminalCanvas_render_bridge;
 
+    bool install_presentation(
+        std::shared_ptr<const vnm_terminal::Terminal_canvas_frame>              frame,
+        std::shared_ptr<const vnm_terminal::internal::Terminal_render_snapshot> native_snapshot);
     void bind_window_signals(QQuickWindow* window);
     void bind_screen_signals(QScreen* screen);
     void refresh_render_state();
