@@ -2079,6 +2079,12 @@ public:
         return m_pending_callback_queue.high_water_reached();
     }
 
+    std::size_t pending_output_bytes() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_pending_callback_queue.byte_count();
+    }
+
     bool has_pending_or_active_callbacks()
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -2455,6 +2461,16 @@ Terminal_key_event_result Terminal_session::write_key_event(
     const QKeyEvent& event,
     std::uint64_t    interaction_trace_id)
 {
+    std::optional<Interaction_trace_scope> trace_scope;
+    if (interaction_trace_enabled()) {
+        if (interaction_trace_id == 0U) {
+            interaction_trace_id = current_interaction_trace_correlation_id();
+        }
+        if (interaction_trace_id == 0U) {
+            interaction_trace_id = next_interaction_trace_correlation_id();
+        }
+        trace_scope.emplace(interaction_trace_id);
+    }
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     Input_frontier_scope frontier(*this);
     process_backend_callback_events_to_current_epoch();
@@ -3999,13 +4015,27 @@ void Terminal_session::release_backend_callback_frontier(std::uint64_t epoch)
 
 std::uint64_t Terminal_session::begin_input_frontier(bool fresh_ingress)
 {
+    const std::uint64_t trace_id = interaction_trace_enabled()
+        ? current_interaction_trace_correlation_id() : 0U;
+    const auto requested = trace_id != 0U ? std::chrono::steady_clock::now()
+                                         : std::chrono::steady_clock::time_point{};
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    const auto acquired = trace_id != 0U ? std::chrono::steady_clock::now()
+                                        : std::chrono::steady_clock::time_point{};
     const bool owns_seal = fresh_ingress || m_input_frontier_stack.empty();
     const std::uint64_t epoch = owns_seal
         ? m_callback_lifetime->capture_backend_callback_frontier()
         : m_input_frontier_stack.back().epoch;
     m_input_frontier_stack.push_back({epoch, owns_seal});
     m_input_frontier_epoch = epoch;
+    if (trace_id != 0U && owns_seal) {
+        record_interaction_trace("session", "input-frontier",
+            QStringLiteral("owner_wait_ns=%1 frontier=%2 depth=%3")
+                .arg(std::chrono::duration_cast<std::chrono::nanoseconds>(acquired - requested).count())
+                .arg(epoch)
+                .arg(m_input_frontier_stack.size()),
+            trace_id);
+    }
     return *m_input_frontier_epoch;
 }
 
@@ -4453,6 +4483,7 @@ void Terminal_session::clear_search()
 
 bool Terminal_session::search_next()
 {
+    VNM_TERMINAL_PROFILE_SCOPE("Terminal_session::search_next");
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     Input_frontier_scope frontier(*this);
     process_backend_callback_events_to_current_epoch();
@@ -4465,6 +4496,7 @@ bool Terminal_session::search_next()
 
 bool Terminal_session::search_previous()
 {
+    VNM_TERMINAL_PROFILE_SCOPE("Terminal_session::search_previous");
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     Input_frontier_scope frontier(*this);
     process_backend_callback_events_to_current_epoch();
@@ -8072,17 +8104,56 @@ Backend_callback_drain_stop Terminal_session::process_backend_callback_events_un
     std::uint64_t target_epoch,
     std::optional<std::chrono::steady_clock::duration> budget)
 {
+    const std::uint64_t trace_id = interaction_trace_enabled()
+        ? current_interaction_trace_correlation_id() : 0U;
+    const auto requested = trace_id != 0U ? std::chrono::steady_clock::now()
+                                         : std::chrono::steady_clock::time_point{};
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    const auto acquired = trace_id != 0U ? std::chrono::steady_clock::now()
+                                        : std::chrono::steady_clock::time_point{};
 
     const std::uint64_t requested_epoch = target_epoch;
     if (m_input_frontier_epoch.has_value()) {
         target_epoch = std::min(target_epoch, *m_input_frontier_epoch);
     }
 
+    if (trace_id != 0U) {
+        record_interaction_trace("session", "input-drain-begin",
+            QStringLiteral(
+                "owner_wait_ns=%1 frontier=%2 requested=%3 budgeted=%4 "
+                "callback_output_bytes=%5 session_output_bytes=%6")
+                .arg(std::chrono::duration_cast<std::chrono::nanoseconds>(acquired - requested).count())
+                .arg(target_epoch)
+                .arg(requested_epoch)
+                .arg(budget.has_value())
+                .arg(m_callback_lifetime->pending_output_bytes())
+                .arg(m_output_queue.byte_count()),
+            trace_id);
+    }
+    const auto drain_started = trace_id != 0U ? std::chrono::steady_clock::now()
+                                             : std::chrono::steady_clock::time_point{};
+    const auto finish = [&](Backend_callback_drain_stop stop) {
+        if (trace_id != 0U) {
+            const auto elapsed = std::chrono::steady_clock::now() - drain_started;
+            record_interaction_trace("session", "input-drain-end",
+                QStringLiteral(
+                    "elapsed_ns=%1 frontier=%2 stop=%3 settled=%4 "
+                    "callback_output_bytes=%5 session_output_bytes=%6")
+                    .arg(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count())
+                    .arg(target_epoch)
+                    .arg(static_cast<int>(stop))
+                    .arg(input_frontier_ready(target_epoch))
+                    .arg(m_callback_lifetime->pending_output_bytes())
+                    .arg(m_output_queue.byte_count()),
+                trace_id);
+        }
+        return stop;
+    };
+
     if (backend_output_settled(target_epoch)) {
-        return target_epoch < requested_epoch
+        return finish(target_epoch < requested_epoch
             ? Backend_callback_drain_stop::UNSETTLED
-            : Backend_callback_drain_stop::COMPLETE;
+            : Backend_callback_drain_stop::COMPLETE);
     }
 
     Backend_callback_drain_deadline deadline = std::nullopt;
@@ -8096,9 +8167,9 @@ Backend_callback_drain_stop Terminal_session::process_backend_callback_events_un
         Backend_callback_drain_policy::DRAIN_CALLBACKS,
         deadline,
         target_epoch);
-    return target_epoch < requested_epoch && stop == Backend_callback_drain_stop::COMPLETE
+    return finish(target_epoch < requested_epoch && stop == Backend_callback_drain_stop::COMPLETE
         ? Backend_callback_drain_stop::UNSETTLED
-        : stop;
+        : stop);
 }
 
 void Terminal_session::pause_backend_output_from_callback_ingress()
@@ -10740,6 +10811,7 @@ void Terminal_session::apply_search_matches_to_snapshot(
     Terminal_render_snapshot& snapshot,
     std::uint64_t             active_buffer_epoch) const
 {
+    VNM_TERMINAL_PROFILE_SCOPE("Terminal_session::apply_search_matches_to_snapshot");
     if (snapshot.row_coverage_snapshot) {
         auto coverage = std::make_shared<Terminal_render_snapshot>(*snapshot.row_coverage_snapshot);
         coverage->search_match_spans =
@@ -10773,6 +10845,7 @@ bool Terminal_session::publish_completed_search_result(QString message)
 
 bool Terminal_session::reveal_current_search_match(QString message)
 {
+    VNM_TERMINAL_PROFILE_SCOPE("Terminal_session::reveal_current_search_match");
     const std::optional<terminal_search_match_t> match = m_search.current_match();
     if (!match.has_value() || !m_screen_model.has_value()) {
         return false;

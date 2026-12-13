@@ -1,4 +1,5 @@
 #include "vnm_terminal/internal/backend_contract.h"
+#include "vnm_terminal/internal/interaction_trace.h"
 #include "vnm_terminal/internal/render_snapshot.h"
 #include "vnm_terminal/internal/vnm_terminal_surface_render_bridge.h"
 #include "vnm_terminal/vnm_terminal_surface.h"
@@ -142,6 +143,7 @@ struct Benchmark_options
         k_default_continuous_output_iterations;
     int                    polish_delay_us  = k_default_polish_delay;
     int                    pre_echo_backlog = k_default_backlog;
+    int                    pre_input_backlog = 0;
     std::vector<int>       catchup_budgets_us{0, 250, 1000, 4000};
     std::vector<int>       echo_delay_us{0, 500, 1500, 3000, 6000};
     QString                output_path;
@@ -149,6 +151,7 @@ struct Benchmark_options
     bool                   validate_json    = false;
     bool                   queue_contract   = false;
     bool                   continuous_output_contract = false;
+    bool                   interaction_trace = false;
     bool                   help             = false;
 };
 
@@ -621,6 +624,19 @@ bool parse_options(
             }
         }
         else
+        if (arg == QStringLiteral("--pre-input-backlog")) {
+            const std::optional<QString> value = require_value();
+            if (!value.has_value() ||
+                !parse_int(*value, 0, k_max_backlog, &options->pre_input_backlog, out_error))
+            {
+                return false;
+            }
+        }
+        else
+        if (arg == QStringLiteral("--interaction-trace")) {
+            options->interaction_trace = true;
+        }
+        else
         if (arg == QStringLiteral("--output")) {
             const std::optional<QString> value = require_value();
             if (!value.has_value()) {
@@ -656,6 +672,14 @@ bool parse_options(
         return false;
     }
 
+    if ((options->queue_contract || options->continuous_output_contract) &&
+        (options->pre_input_backlog != 0 || options->interaction_trace))
+    {
+        *out_error = QStringLiteral(
+            "pre-input backlog and interaction tracing require the catch-up workload");
+        return false;
+    }
+
     if (!options->queue_contract &&
         !options->continuous_output_contract &&
         !list_contains(options->catchup_budgets_us, 0))
@@ -681,6 +705,8 @@ void print_usage()
         << "  --echo-delay-us LIST       comma-separated echo delay buckets\n"
         << "  --polish-delay-us N        simulated input-to-polish frame window\n"
         << "  --pre-echo-backlog N       4096-byte cursor-neutral backlog slices before echo\n"
+        << "  --pre-input-backlog N      4096-byte cursor-neutral slices queued before input, default 0\n"
+        << "  --interaction-trace        record opt-in input drain stages (adds diagnostic overhead)\n"
         << "  --output PATH              write JSON to PATH instead of stdout\n"
         << "  --quiet                    suppress non-JSON status output\n"
         << "  --queue-contract           run deterministic queue-frontier capture contract\n"
@@ -1441,6 +1467,13 @@ Sample_result run_attempt(
         sample.snapshot_sequence_before = before_snapshot->metadata.sequence;
     }
 
+    if (options.pre_input_backlog != 0 &&
+        !backend.emit_output(QByteArray(options.pre_input_backlog * k_backlog_slice_bytes, '\0')))
+    {
+        *out_error = QStringLiteral("scripted backend rejected pre-input backlog");
+        return sample;
+    }
+
     const steady_clock::time_point input_started = steady_clock::now();
     sample.input_accepted = send_input_key(surface);
     const steady_clock::time_point input_finished = steady_clock::now();
@@ -1645,6 +1678,14 @@ QJsonObject config_json(const Benchmark_options& options)
     object.insert(QStringLiteral("polish_delay_us"), options.polish_delay_us);
     object.insert(QStringLiteral("pre_echo_backlog_slices"), options.pre_echo_backlog);
     object.insert(QStringLiteral("pre_echo_backlog_slice_bytes"), k_backlog_slice_bytes);
+    object.insert(QStringLiteral("pre_input_backlog_slices"), options.pre_input_backlog);
+    object.insert(QStringLiteral("pre_input_backlog_slice_bytes"), k_backlog_slice_bytes);
+    object.insert(QStringLiteral("pre_input_backlog_semantics"), QStringLiteral(
+        "cursor-neutral NUL bytes queued in one callback immediately before key dispatch"));
+    object.insert(QStringLiteral("interaction_trace_enabled"), options.interaction_trace);
+    if (options.interaction_trace) {
+        object.insert(QStringLiteral("interaction_trace_path"), term::interaction_trace_path());
+    }
     object.insert(QStringLiteral("catchup_budgets_us"), int_array_json(options.catchup_budgets_us));
     object.insert(QStringLiteral("echo_delay_buckets_us"), int_array_json(options.echo_delay_us));
     object.insert(QStringLiteral("backlog_payload_semantics"), QStringLiteral(
@@ -2380,6 +2421,11 @@ int main(int argc, char** argv)
     if (options.help) {
         print_usage();
         return 0;
+    }
+
+    if (options.interaction_trace && !term::set_interaction_trace_enabled(true, &error)) {
+        std::cerr << error.toStdString() << "\n";
+        return 1;
     }
 
     if (options.queue_contract) {

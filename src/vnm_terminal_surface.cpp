@@ -6198,6 +6198,13 @@ void VNM_TerminalSurface::itemChange(ItemChange change, const ItemChangeData& va
 
 bool VNM_TerminalSurface::event(QEvent* event)
 {
+    std::optional<term::Interaction_trace_scope> key_trace_scope;
+    if (event->type() == QEvent::KeyPress && term::interaction_trace_enabled()) {
+        const std::uint64_t trace_id = term::next_interaction_trace_correlation_id();
+        key_trace_scope.emplace(trace_id);
+        record_key_interaction_diagnostic(
+            "surface", "key-dispatch", *static_cast<QKeyEvent*>(event), trace_id);
+    }
     // A frontier drain can synchronously complete or cancel a reader. Bind
     // Return to the read that was outstanding when the physical key arrived.
     if ((event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease) &&
@@ -6276,9 +6283,13 @@ void VNM_TerminalSurface::keyPressEvent(QKeyEvent* event)
         m_private->dismiss_copy_intent();
     }
 
-    const std::uint64_t trace_id = term::interaction_trace_enabled()
-        ? term::next_interaction_trace_correlation_id()
-        : 0U;
+    std::uint64_t trace_id = 0U;
+    if (term::interaction_trace_enabled()) {
+        trace_id = term::current_interaction_trace_correlation_id();
+        if (trace_id == 0U) {
+            trace_id = term::next_interaction_trace_correlation_id();
+        }
+    }
     record_key_interaction_diagnostic("surface", "key-press", *event, trace_id);
 
     if (is_plain_copy_shortcut(*event)) {

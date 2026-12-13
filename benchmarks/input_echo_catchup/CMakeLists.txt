@@ -74,6 +74,7 @@ if(vnm_terminal_surface_testing_enabled)
             "--echo-delay-us" "0,1000,4000"
             "--polish-delay-us" "2000"
             "--pre-echo-backlog" "2"
+            "--pre-input-backlog" "2"
             "--output" "${CMAKE_CURRENT_BINARY_DIR}/input_echo_catchup_validate_output.json"
             "--quiet"
             "--validate-json"
