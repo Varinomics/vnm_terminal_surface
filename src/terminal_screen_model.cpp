@@ -144,6 +144,33 @@ bool is_single_width_non_ascii_bmp(QChar character)
     return width_for_codepoint(static_cast<char32_t>(codepoint)).cells == 1;
 }
 
+template <typename Cell>
+void write_search_row_text(
+    const std::vector<Cell>&  cells,
+    std::size_t               source_width,
+    Terminal_search_row_text& out_text)
+{
+    out_text.source_width = static_cast<std::int32_t>(source_width);
+    out_text.units.reserve(source_width);
+    const int column_count = static_cast<int>(cells.size());
+    int       next_column  = 0;
+    for (int column = 0; column < column_count; ++column) {
+        const Cell& cell = cells[static_cast<std::size_t>(column)];
+        if (!cell.occupied || cell.wide_continuation || cell.text.isEmpty()) {
+            continue;
+        }
+
+        while (next_column < column) {
+            out_text.append_padding_column(next_column);
+            ++next_column;
+        }
+
+        const int end_column = column + std::max(1, cell.display_width);
+        out_text.append_cell_text(cell.text, column, end_column);
+        next_column = std::max(next_column, end_column);
+    }
+}
+
 terminal_history_handle_t retained_history_handle_from_provenance(
     const Terminal_retained_line_provenance& provenance)
 {
@@ -3975,14 +4002,11 @@ int Terminal_screen_model::Primary_backing_buffer::retained_history_size() const
     return static_cast<int>(retained_history.index.size());
 }
 
-std::optional<Terminal_screen_model::retained_row_record_t>
-Terminal_screen_model::Primary_backing_buffer::materialize_retained_history_record(
+std::optional<Terminal_history_row_record>
+Terminal_screen_model::Primary_backing_buffer::decode_retained_history_record(
     std::size_t                              index,
     Terminal_history_row_record_image_decode image_decode) const
 {
-    VNM_TERMINAL_PROFILE_SCOPE(
-        "Terminal_screen_model::Primary_backing_buffer::materialize_retained_history_record");
-
     if (index >= retained_history.index.size()) {
         return std::nullopt;
     }
@@ -3997,8 +4021,25 @@ Terminal_screen_model::Primary_backing_buffer::materialize_retained_history_reco
         throw_retained_history_storage_failure();
     }
 
+    return std::move(decoded.record);
+}
+
+std::optional<Terminal_screen_model::retained_row_record_t>
+Terminal_screen_model::Primary_backing_buffer::materialize_retained_history_record(
+    std::size_t                              index,
+    Terminal_history_row_record_image_decode image_decode) const
+{
+    VNM_TERMINAL_PROFILE_SCOPE(
+        "Terminal_screen_model::Primary_backing_buffer::materialize_retained_history_record");
+
+    std::optional<Terminal_history_row_record> record =
+        decode_retained_history_record(index, image_decode);
+    if (!record.has_value()) {
+        return std::nullopt;
+    }
+
     return Terminal_screen_model::retained_row_record_from_history_row_record(
-        std::move(decoded.record));
+        std::move(*record));
 }
 
 std::optional<terminal_history_handle_t>
@@ -10703,30 +10744,41 @@ bool Terminal_screen_model::search_row_text(
     int                       logical_row,
     Terminal_search_row_text& out_text) const
 {
-    return search_row_text_impl(buffer_id, logical_row, true, out_text);
+    return search_row_text_impl(buffer_id, logical_row, true, out_text, nullptr);
 }
 
 bool Terminal_screen_model::search_source_row_text(
     Terminal_buffer_id        buffer_id,
     int                       logical_row,
-    Terminal_search_row_text& out_text) const
+    Terminal_search_row_text& out_text,
+    std::uint64_t*            out_active_image_revision) const
 {
-    return search_row_text_impl(buffer_id, logical_row, false, out_text);
+    return search_row_text_impl(buffer_id, logical_row, false, out_text, out_active_image_revision);
 }
 
 bool Terminal_screen_model::search_row_text_impl(
     Terminal_buffer_id        buffer_id,
     int                       logical_row,
     bool                      current_geometry,
-    Terminal_search_row_text& out_text) const
+    Terminal_search_row_text& out_text,
+    std::uint64_t*            out_active_image_revision) const
 {
     out_text.clear();
+    if (out_active_image_revision != nullptr) {
+        *out_active_image_revision = 0U;
+    }
     if (logical_row < 0) {
         return false;
     }
 
-    // The active-grid row is borrowed rather than taken through
-    // primary_backing_row, which returns a whole row by value.
+    // Borrow the active row once. Its text generation can stay the same
+    // when an image is placed in otherwise empty cells.
+    const auto active_cells = [out_active_image_revision](const Terminal_screen_row& row) {
+        if (out_active_image_revision != nullptr && row.image_slice != nullptr) {
+            *out_active_image_revision = row.image_slice->revision;
+        }
+        return &row.cells;
+    };
     const std::vector<Cell>*           source_cells = nullptr;
     std::optional<Terminal_screen_row> materialized;
     if (buffer_id == Terminal_buffer_id::ALTERNATE) {
@@ -10735,18 +10787,26 @@ bool Terminal_screen_model::search_row_text_impl(
         if (row == nullptr) {
             return false;
         }
-        source_cells = &row->cells;
+        source_cells = active_cells(*row);
     }
     else
     if (logical_row < scrollback_size()) {
-        std::optional<retained_row_record_t> record =
-            m_primary_backing.materialize_retained_history_record(
+        std::optional<Terminal_history_row_record> record =
+            m_primary_backing.decode_retained_history_record(
                 static_cast<std::size_t>(logical_row),
                 Terminal_history_row_record_image_decode::SKIP_PIXELS);
         if (!record.has_value()) {
             return false;
         }
-        materialized = std::move(record->row);
+
+        // The search source uses the physical spans stored in history, even
+        // for a wide glyph clipped to a single column before the row retired.
+        if (!current_geometry) {
+            write_search_row_text(record->cells, record->cells.size(), out_text);
+            return true;
+        }
+
+        materialized = retained_row_record_from_history_row_record(std::move(*record)).row;
         source_cells = &materialized->cells;
     }
     else {
@@ -10755,34 +10815,15 @@ bool Terminal_screen_model::search_row_text_impl(
         if (!active_row.has_value()) {
             return false;
         }
-        source_cells = &primary_active_grid_rows()[
-            static_cast<std::size_t>(active_row->value)].cells;
+        source_cells = active_cells(primary_active_grid_rows()[
+            static_cast<std::size_t>(active_row->value)]);
     }
 
-    out_text.source_width = static_cast<std::int32_t>(source_cells->size());
-    out_text.units.reserve(source_cells->size());
     std::vector<Cell> visual_projection;
     const std::vector<Cell>& visual_row = current_geometry
         ? row_cells_for_current_geometry(*source_cells, visual_projection)
         : *source_cells;
-    const int column_count = static_cast<int>(visual_row.size());
-    int       next_column  = 0;
-    for (int column = 0; column < column_count; ++column) {
-        const Cell& cell = visual_row[static_cast<std::size_t>(column)];
-        if (!cell.occupied || cell.wide_continuation || cell.text.isEmpty()) {
-            continue;
-        }
-
-        while (next_column < column) {
-            out_text.append_padding_column(next_column);
-            ++next_column;
-        }
-
-        const int end_column = column + std::max(1, cell.display_width);
-        out_text.append_cell_text(cell.text, column, end_column);
-        next_column = std::max(next_column, end_column);
-    }
-
+    write_search_row_text(visual_row, source_cells->size(), out_text);
     return true;
 }
 

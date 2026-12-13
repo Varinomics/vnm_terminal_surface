@@ -594,6 +594,35 @@ bool test_retained_history_row_cell_fields_round_trip()
     return ok;
 }
 
+bool test_retained_search_source_preserves_stored_columns()
+{
+    using Buffer = term::Terminal_buffer_id;
+
+    term::Terminal_screen_model model = make_model(1, 9);
+    const QByteArray wide_glyph = bytes_from_hex("e4b8ad");
+    (void)model.ingest(QByteArrayLiteral("A \x1b[2C") + wide_glyph +
+        QByteArrayLiteral(" \r\nabc \r\n"));
+    (void)model.resize({1, 5});
+
+    term::Terminal_search_row_text source;
+    bool ok = check(model.search_source_row_text(Buffer::PRIMARY, 0, source),
+        "the retained search source remains available after narrowing");
+    ok &= check(source.source_width == 9 &&
+        source.view() == QStringLiteral("A   \u4e2d ") &&
+        source.padding_runs.size() == 1U &&
+        source.padding_runs.front().first_unit == 2 && source.padding_runs.front().end_unit == 4,
+        "only the cursor gap is padding between written spaces and the wide glyph");
+    ok &= check(!source.identity_spans &&
+        source.spans == std::vector<term::terminal_search_column_span_t>{
+            {0, 1}, {1, 2}, {2, 3}, {3, 4}, {4, 6}, {6, 7}},
+        "retained search keeps the wide span and the following written space");
+    ok &= check(model.search_source_row_text(Buffer::PRIMARY, 1, source) &&
+        source.source_width == 9 && source.view() == QStringLiteral("abc ") &&
+        source.identity_spans && source.spans.empty() && source.padding_runs.empty(),
+        "plain retained text keeps its trailing space and has no implicit gaps");
+    return ok;
+}
+
 bool test_structural_action_retention_can_be_disabled()
 {
     bool ok = true;
@@ -3042,6 +3071,14 @@ bool test_no_autowrap_clipped_wide_glyph_survives_dch_history()
         ok &= check(model.scrollback_size() == 1,
             "DCH-shifted row enters retained history");
         model.discard_retained_lookup_cache_for_testing();
+        term::Terminal_search_row_text source;
+        const term::terminal_search_column_span_t physical_span{heart_column, heart_column + 1};
+        ok &= check(model.search_source_row_text(term::Terminal_buffer_id::PRIMARY, 0, source) &&
+                source.view() == expected_row_text && source.source_width == 4 &&
+                source.spans.size() == static_cast<std::size_t>(heart_column + 2) &&
+                source.spans[static_cast<std::size_t>(heart_column)] == physical_span &&
+                source.spans.back() == physical_span,
+            "both code units of the clipped glyph map to its one stored column");
         const auto cells = model.retained_history_row_cells_for_testing(
             term::Terminal_buffer_id::PRIMARY, 0);
         ok &= check(cells.has_value() && cells->size() == 4U,
@@ -3189,6 +3226,7 @@ int main()
     ok &= test_retained_history_capacity_override();
     ok &= test_oversize_retained_history_row_is_discarded();
     ok &= test_retained_history_row_cell_fields_round_trip();
+    ok &= test_retained_search_source_preserves_stored_columns();
     ok &= test_structural_action_retention_can_be_disabled();
     ok &= test_printable_controls_wrap_and_scrollback();
     ok &= test_printable_ascii_span_semantics();

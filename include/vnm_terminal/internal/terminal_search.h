@@ -80,7 +80,6 @@ struct Terminal_search_source_row
 {
     std::uint64_t            retained_line_id = 0U;
     std::uint64_t            content_generation = 0U;
-    std::uint64_t            retained_ordinal = 0U;
     int                      active_grid_row = -1;
     Terminal_search_row_text text;
 };
@@ -92,8 +91,13 @@ struct Terminal_search_source_update
     std::uint64_t                           first_retained_ordinal = 0U;
     std::uint64_t                           end_retained_ordinal = 0U;
     bool                                    reset_retained_rows = false;
+    // Ordinals below this end were rewritten. A clear restarts ordinals
+    // at zero. Recapturing an unchanged source supplies neither event.
+    std::optional<std::uint64_t>            retained_rewrite_end;
     bool                                    reset_active_rows = false;
     bool                                    rescan_all_rows = false;
+    // Contiguous suffix ending at end_retained_ordinal. Surviving ordinals
+    // are immutable until reset_retained_rows replaces the entire range.
     std::vector<Terminal_search_source_row> retained_rows;
     std::vector<Terminal_search_source_row> active_rows;
 };

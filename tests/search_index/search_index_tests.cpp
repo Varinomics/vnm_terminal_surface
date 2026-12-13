@@ -1,11 +1,10 @@
 #include "vnm_terminal/internal/terminal_screen_model.h"
 #include "vnm_terminal/internal/terminal_search.h"
+#include "helpers/search_worker_barrier.h"
 #include "helpers/test_check.h"
 
 #include <QByteArray>
-#include <QSemaphore>
 #include <QString>
-#include <QThreadPool>
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -19,6 +18,7 @@ namespace term = vnm_terminal::internal;
 namespace {
 
 using vnm_terminal::test_helpers::check;
+using vnm_terminal::test_helpers::Search_worker_barrier;
 
 // The published render snapshot is the oracle for search text. This is the
 // transcription of searchable_projection_row, applied to the cells a snapshot
@@ -114,62 +114,6 @@ term::Terminal_search_source_row search_test_row(
     }
     return row;
 }
-
-term::Terminal_search_source_row retained_search_test_row(
-    std::uint64_t identity,
-    std::uint64_t ordinal,
-    QStringView   text)
-{
-    auto row = search_test_row(identity, -1, text);
-    row.retained_ordinal = ordinal;
-    return row;
-}
-
-class Search_worker_barrier
-{
-public:
-    Search_worker_barrier()
-
-    :
-        m_pool(QThreadPool::globalInstance()),
-        m_previous_width(m_pool->maxThreadCount())
-    {
-        m_pool->setMaxThreadCount(1);
-        m_pool->start([
-                this
-            ]()
-            {
-                m_started.release();
-                m_release.acquire();
-                m_finished.release();
-            });
-    }
-
-    ~Search_worker_barrier()
-    {
-        release();
-        m_finished.acquire();
-        m_pool->setMaxThreadCount(m_previous_width);
-    }
-
-    bool started() { return m_started.tryAcquire(1, 5000); }
-
-    void release()
-    {
-        if (!m_released) {
-            m_released = true;
-            m_release.release();
-        }
-    }
-
-private:
-    QThreadPool* m_pool;
-    int          m_previous_width;
-    QSemaphore   m_started;
-    QSemaphore   m_release;
-    QSemaphore   m_finished;
-    bool         m_released = false;
-};
 
 bool test_case_mode_rescans_and_preserves_unicode_cell_spans()
 {
@@ -324,9 +268,9 @@ bool test_active_reset_preserves_retained_matches_with_history_changes()
     initial.reset_retained_rows          = true;
     initial.reset_active_rows            = true;
     initial.retained_rows = {
-        retained_search_test_row(1U, 0U, u"a"),
-        retained_search_test_row(2U, 1U, u"a"),
-        retained_search_test_row(3U, 2U, u"-"),
+        search_test_row(1U, -1, u"a"),
+        search_test_row(2U, -1, u"a"),
+        search_test_row(3U, -1, u"-"),
     };
     initial.active_rows = {
         search_test_row(4U, 0, u"a"),
@@ -348,7 +292,7 @@ bool test_active_reset_preserves_retained_matches_with_history_changes()
     replacement.first_retained_ordinal = 1U;
     replacement.end_retained_ordinal   = 4U;
     replacement.reset_active_rows      = true;
-    replacement.retained_rows.push_back(retained_search_test_row(7U, 3U, u"aa"));
+    replacement.retained_rows.push_back(search_test_row(7U, -1, u"aa"));
     replacement.active_rows = {
         search_test_row(8U,  0, u"-"),
         search_test_row(9U,  1, u"a"),
@@ -419,9 +363,9 @@ bool test_history_refresh_tracks_line_fragments_and_evicted_anchors()
     source.reset_retained_rows          = true;
     source.reset_active_rows            = true;
     source.retained_rows = {
-        retained_search_test_row(1U, 0U, u"aa"),
-        retained_search_test_row(2U, 1U, u"a"),
-        retained_search_test_row(3U, 2U, u"a"),
+        search_test_row(1U, -1, u"aa"),
+        search_test_row(2U, -1, u"a"),
+        search_test_row(3U, -1, u"a"),
     };
     source.active_rows = {search_test_row(3U, 0, u"aa")};
     search.update_source(source);
@@ -434,7 +378,7 @@ bool test_history_refresh_tracks_line_fragments_and_evicted_anchors()
     source.revision               = 2U;
     source.first_retained_ordinal = 1U;
     source.end_retained_ordinal   = 4U;
-    source.retained_rows = {retained_search_test_row(3U, 3U, u"aa")};
+    source.retained_rows = {search_test_row(3U, -1, u"aa")};
     source.active_rows   = {search_test_row(4U, 0, u"-")};
     search.update_source(source);
     ok &= check(search.wait_for_completion_for_testing(std::chrono::seconds(5)),
@@ -472,6 +416,418 @@ bool test_history_refresh_tracks_line_fragments_and_evicted_anchors()
     return ok;
 }
 
+bool test_history_rewrite_invalidates_only_retained_anchors()
+{
+    term::Terminal_search_controller search;
+    term::Terminal_search_source_update source;
+    source.identity.grid_size           = {1, 20};
+    source.identity.active_buffer_epoch = 1U;
+    source.revision                     = 1U;
+    source.end_retained_ordinal         = 2U;
+    source.reset_retained_rows          = true;
+    source.reset_active_rows            = true;
+    source.retained_rows = {
+        search_test_row(11U, -1, u"a"),
+        search_test_row(12U, -1, u"aa"),
+    };
+    source.active_rows = {search_test_row(13U, 0, u"aa")};
+    search.update_source(source);
+    search.set_query(QStringLiteral("a"), 1);
+    bool ok = check(search.wait_for_completion_for_testing(std::chrono::seconds(5)) &&
+                    search.select_next() && search.result_state().current_match == 3,
+        "select the second occurrence on the second retained row");
+
+    ++source.revision;
+    search.update_source(source);
+    ok &= check(search.wait_for_completion_for_testing(std::chrono::seconds(5)) &&
+                search.result_state().current_match == 3,
+        "recapturing an unchanged corpus preserves the occurrence");
+
+    ++source.revision;
+    source.retained_rewrite_end = source.end_retained_ordinal;
+    search.update_source(source);
+    ok &= check(search.wait_for_completion_for_testing(std::chrono::seconds(5)) &&
+                search.result_state().current_match == 2,
+        "rewriting the ring selects the first occurrence at the prior row");
+    ok &= check(search.select_previous() && search.select_previous() &&
+                search.result_state().current_match == 5,
+        "select the second occurrence on the active row");
+
+    ++source.revision;
+    search.update_source(source);
+    ok &= check(search.wait_for_completion_for_testing(std::chrono::seconds(5)) &&
+                search.result_state().current_match == 5,
+        "rewriting retained history preserves the active occurrence");
+    return ok;
+}
+
+bool check_against_full_scan(
+    term::Terminal_search_controller& search,
+    term::Terminal_search_controller& full,
+    int                               expected_count)
+{
+    if (!check(search.wait_for_completion_for_testing(std::chrono::seconds(5)) &&
+               full.wait_for_completion_for_testing(std::chrono::seconds(5)),
+            "both width refreshes complete") ||
+        !check(search.result_state() == full.result_state() &&
+               search.result_state().match_count == expected_count,
+            "history refresh matches the full scan and the visible literal count"))
+    {
+        return false;
+    }
+
+    if (expected_count == 0) {
+        return check(!search.current_match() && !search.select_next() && !search.select_previous(),
+            "a fully clipped match is unavailable to navigation");
+    }
+
+    // Visit every occurrence, wrap and return to the original anchor.
+    for (int step = 0; step < expected_count; ++step) {
+        const auto actual   = search.current_match();
+        const auto expected = full.current_match();
+        if (!check(
+                actual && expected && actual->identity == expected->identity &&
+                actual->public_row   == expected->public_row                 &&
+                actual->first_column == expected->first_column               &&
+                actual->column_count == expected->column_count               &&
+                search.result_state() == full.result_state(),
+                "every match has the full scan's identity, coordinates and display index") ||
+            !check(search.select_next() && full.select_next(), "forward navigation succeeds"))
+        {
+            return false;
+        }
+    }
+    return check(search.select_previous() && full.select_previous() &&
+                 search.result_state() == full.result_state() &&
+                 search.select_next() && full.select_next(),
+        "backward navigation after wrap agrees with the full scan");
+}
+
+bool test_retained_width_refresh_matches_full_scan()
+{
+    term::Terminal_search_controller search;
+    term::Terminal_search_controller full;
+    auto wide = search_test_row(12U, -1, u"aa");
+    wide.text.append_cell_text(u"\u6f22\u0301", 2, 4);
+    wide.text.append_cell_text(u"a", 4, 5);
+
+    term::Terminal_search_source_update update;
+    update.identity.grid_size           = {2, 20};
+    update.identity.active_buffer_epoch = 1U;
+    update.revision                     = 1U;
+    update.first_retained_ordinal       = 7U;
+    update.end_retained_ordinal         = 12U;
+    update.reset_retained_rows          = true;
+    update.reset_active_rows            = true;
+    update.retained_rows = {
+        search_test_row(11U, -1, u"aA"),
+        search_test_row(12U, -1, u"a----a"),
+        wide,
+        search_test_row(13U, -1, u"aaaaaaaaaaaaaaaa"),
+        search_test_row(14U, -1, u"----a"),
+    };
+    update.active_rows = {
+        search_test_row(14U, 0, u"aa"),
+        search_test_row(15U, 1, u"-"),
+    };
+    search.update_source(update);
+    full.update_source(update);
+    search.set_query(QStringLiteral("a"), 2);
+    full.set_query(QStringLiteral("a"), 2);
+    bool ok = check_against_full_scan(search, full, 25);
+    const auto anchor = search.current_match();
+
+    update.retained_rows.clear();
+    update.reset_retained_rows = false;
+    const auto resize = [
+            &
+        ](int columns)
+        {
+            ++update.revision;
+            ++update.identity.content_basis.grid_reflow_generation;
+            update.identity.grid_size.columns = columns;
+            search.update_source(update);
+            auto reference = update;
+            reference.rescan_all_rows = true;
+            full.update_source(std::move(reference));
+        };
+    resize(40);
+    ok &= check(search.result_state().status == term::Terminal_search_result_status::SEARCHING &&
+                !search.current_match() && !search.select_next(),
+        "even an unclipped width change keeps results hidden until publication");
+    ok &= check_against_full_scan(search, full, 25);
+    resize(3);
+    ok &= check_against_full_scan(search, full, 9);
+    const auto shifted = search.current_match();
+    ok &= check(anchor && shifted && anchor->identity == shifted->identity &&
+                anchor->first_column == 0 && shifted->first_column == 1,
+        "clipping an earlier fragment preserves the ordinal in its logical line");
+    resize(5);
+    ok &= check_against_full_scan(search, full, 13);
+    resize(6);
+    ok &= check_against_full_scan(search, full, 15);
+
+    search.set_query(QStringLiteral("\u0301"), 0);
+    full.set_query(QStringLiteral("\u0301"), 0);
+    ok &= check_against_full_scan(search, full, 1);
+    resize(3);
+    ok &= check_against_full_scan(search, full, 0);
+    resize(4);
+    ok &= check_against_full_scan(search, full, 1);
+    const auto revealed = search.current_match();
+    ok &= check(revealed && revealed->public_row == 2 &&
+                revealed->first_column == 2 && revealed->column_count == 2,
+        "revealing a combining mark restores the entire wide cell");
+
+    search.set_query(QStringLiteral("a"), 2);
+    full.set_query(QStringLiteral("a"), 2);
+    ok &= check_against_full_scan(search, full, 10);
+    {
+        Search_worker_barrier barrier;
+        if (!check(barrier.started(), "queued reflow barrier starts")) {
+            return false;
+        }
+        resize(20);
+        ++update.first_retained_ordinal;
+        ++update.end_retained_ordinal;
+        ++update.identity.row_origin_generation;
+        update.retained_rows = {search_test_row(16U, -1, u"aAaaa")};
+        update.active_rows   = {search_test_row(17U, 0, u"-")};
+        update.identity.grid_size.rows = 1;
+        resize(3);
+        barrier.release();
+        ok &= check_against_full_scan(search, full, 8);
+    }
+
+    update.retained_rows.clear();
+    search.set_case_sensitive(false);
+    full.set_case_sensitive(false);
+    resize(5);
+    ok &= check_against_full_scan(search, full, 15);
+    return ok;
+}
+
+bool test_unpublished_results_do_not_choose_a_search_anchor()
+{
+    term::Terminal_search_controller search;
+    term::Terminal_search_source_update source;
+    source.identity.grid_size           = {2, 8};
+    source.identity.active_buffer_epoch = 1U;
+    source.revision                     = 1U;
+    source.end_retained_ordinal         = 2U;
+    source.reset_retained_rows          = true;
+    source.reset_active_rows            = true;
+    source.retained_rows = {
+        search_test_row(11U, -1, u"a----a"),
+        search_test_row(12U, -1, u"a"),
+    };
+    source.active_rows = {
+        search_test_row(13U, 0, u"-"),
+        search_test_row(14U, 1, u"a"),
+    };
+    search.update_source(source);
+    search.set_query(QStringLiteral("a"), 2);
+    bool ok = check(search.wait_for_idle_for_testing(std::chrono::seconds(5)) &&
+                    !search.current_match() && !search.select_next(),
+        "a fresh query stays private until accepted");
+
+    ++source.revision;
+    source.reset_retained_rows = false;
+    source.retained_rows.clear();
+    source.active_rows[0] = search_test_row(15U, 0, u"a");
+    search.update_source(source);
+    ok &= check(search.wait_for_completion_for_testing(std::chrono::seconds(5)) &&
+                search.result_state().match_count == 5 && search.result_state().current_match == 4,
+        "a fresh query chooses the new earlier hit at the requested row");
+
+    search.set_query(QStringLiteral("A"), 1);
+    search.set_case_sensitive(false);
+    ok &= check(search.wait_for_idle_for_testing(std::chrono::seconds(5)),
+        "a case-insensitive query finishes before its completion is processed");
+    ++source.revision;
+    source.first_retained_ordinal = 1U;
+    source.end_retained_ordinal   = 3U;
+    source.retained_rows = {search_test_row(15U, -1, u"a")};
+    source.active_rows = {
+        search_test_row(14U, 0, u"a"),
+        search_test_row(16U, 1, u"--a---a"),
+    };
+    search.update_source(source);
+    ok &= check(search.wait_for_completion_for_testing(std::chrono::seconds(5)) &&
+                search.result_state().match_count == 5 && search.result_state().current_match == 2,
+        "eviction during a new query preserves its requested public row");
+
+    ++source.revision;
+    source.end_retained_ordinal = 5U;
+    source.retained_rows = {
+        search_test_row(14U, -1, u"a"),
+        search_test_row(16U, -1, u"--a---a"),
+    };
+    source.active_rows = {
+        search_test_row(17U, 0, u"-"),
+        search_test_row(18U, 1, u"-"),
+    };
+    search.update_source(source);
+    search.set_query(QStringLiteral("a"), 3);
+    ok &= check(search.wait_for_completion_for_testing(std::chrono::seconds(5)) &&
+                search.select_next() &&
+                search.result_state().current_match == 5,
+        "select the final retained occurrence in the accepted result");
+    ++source.revision;
+    source.identity.grid_size.columns = 4;
+    source.retained_rows.clear();
+    search.update_source(source);
+    ok &= check(search.wait_for_idle_for_testing(std::chrono::seconds(5)),
+        "a narrower projection completes without being accepted");
+    Search_worker_barrier barrier;
+    if (!check(barrier.started(), "block the worker before superseding the clipped result")) {
+        return false;
+    }
+    ++source.revision;
+    source.identity.grid_size.columns = 8;
+    search.update_source(source);
+    ok &= check(!search.process_completion() && !search.current_match(),
+        "an obsolete completion cannot publish the clipped result");
+    barrier.release();
+    ok &= check(search.wait_for_completion_for_testing(std::chrono::seconds(5)) &&
+                search.result_state().match_count == 5 && search.result_state().current_match == 5,
+        "a private fallback cannot replace the last accepted occurrence");
+    const auto restored = search.current_match();
+    ok &= check(restored && restored->public_row == 3 && restored->first_column == 6 &&
+                restored->identity.history_handle.row_sequence == 16U &&
+                restored->identity.match_ordinal_in_retained_line == 1,
+        "the restored occurrence has the accepted line identity and column");
+    Search_worker_barrier blocked;
+    if (!check(blocked.started(), "block worker cleanup after source loss")) {
+        return false;
+    }
+    search.set_source_unavailable(QStringLiteral("a"));
+    ok &= check(!search.select_next() && !search.select_previous() && !search.current_match(),
+        "source loss immediately disables navigation before worker cleanup");
+    search.clear();
+    ok &= check(!search.select_next() && !search.select_previous() && !search.current_match(),
+        "clearing a query immediately disables navigation before worker cleanup");
+    ++source.revision;
+    source.identity.active_buffer       = term::Terminal_buffer_id::ALTERNATE;
+    source.identity.active_buffer_epoch = 2U;
+    source.active_rows = {
+        search_test_row(16U, 0, u"aAaa"),
+        search_test_row(17U, 1, u"-"),
+    };
+    search.update_source(source);
+    search.set_query(QStringLiteral("a"), 0);
+    search.set_case_sensitive(true);
+    ok &= check(!search.process_completion() && !search.current_match(),
+        "the old completion cannot serve the replacement buffer and case mode");
+    blocked.release();
+    ok &= check(search.wait_for_completion_for_testing(std::chrono::seconds(5)) &&
+                search.result_state().match_count == 3 && search.result_state().current_match == 1 &&
+                search.select_next() && search.result_state().current_match == 2,
+        "navigation begins at the first replacement-buffer hit and skips the uppercase cell");
+    const auto replacement = search.current_match();
+    ok &= check(replacement && replacement->identity.buffer_id == term::Terminal_buffer_id::ALTERNATE &&
+                replacement->identity.active_buffer_epoch == 2U && replacement->first_column == 2,
+        "the new case mode and buffer epoch own the replacement occurrence");
+    return ok;
+}
+
+bool test_opening_query_tracks_its_requested_row_during_appends()
+{
+    term::Terminal_search_source_update source;
+    source.identity.grid_size           = {1, 8};
+    source.identity.active_buffer_epoch = 1U;
+    source.revision                     = 1U;
+    source.end_retained_ordinal         = 6U;
+    source.reset_retained_rows          = true;
+    source.reset_active_rows            = true;
+    source.retained_rows = {
+        search_test_row(11U, -1, u"a"),
+        search_test_row(12U, -1, u"aaa"),
+        search_test_row(13U, -1, u"-"),
+        search_test_row(14U, -1, u"aa"),
+        search_test_row(15U, -1, u"-"),
+        search_test_row(16U, -1, u"a"),
+    };
+    source.active_rows = {search_test_row(17U, 0, u"-")};
+
+    term::Terminal_search_source_update appended;
+    appended.identity             = source.identity;
+    appended.revision             = 2U;
+    appended.end_retained_ordinal = 8U;
+    appended.reset_active_rows    = true;
+    appended.retained_rows = {
+        search_test_row(17U, -1, u"-"),
+        search_test_row(18U, -1, u"aa"),
+    };
+    appended.active_rows = {search_test_row(19U, 0, u"a")};
+
+    bool ok = true;
+    const int first_matches[] = {1, 2, 5, 5, 7, 7, 8};
+    for (int preferred = 0; preferred <= 6; ++preferred) {
+        term::Terminal_search_controller search;
+        search.update_source(source);
+        search.set_query(QStringLiteral("a"), preferred);
+        ok &= check(search.wait_for_idle_for_testing(std::chrono::seconds(5)),
+            "the opening query finishes before the appended rows arrive");
+        search.update_source(appended);
+        ok &= check(search.wait_for_completion_for_testing(std::chrono::seconds(5)) &&
+                    search.result_state().match_count == 10 &&
+                    search.result_state().current_match == first_matches[preferred],
+            "an unaccepted result selects the first hit at or after each requested row");
+    }
+    return ok;
+}
+
+bool test_reflow_during_continuous_history_updates()
+{
+    term::Terminal_search_controller search;
+    term::Terminal_search_controller full;
+    term::Terminal_search_source_update source;
+    source.identity.grid_size           = {1, 8};
+    source.identity.active_buffer_epoch = 1U;
+    source.revision                     = 1U;
+    source.end_retained_ordinal         = 128U;
+    source.reset_retained_rows          = true;
+    source.reset_active_rows            = true;
+    for (std::uint64_t id = 1U; id <= source.end_retained_ordinal; ++id) {
+        source.retained_rows.push_back(search_test_row(id, -1, u"aa----aa"));
+    }
+    source.active_rows = {search_test_row(129U, 0, u"aaaa")};
+    search.update_source(source);
+    full.update_source(source);
+    search.set_query(QStringLiteral("aa"), 120);
+    full.set_query(QStringLiteral("aa"), 120);
+    bool ok = check_against_full_scan(search, full, 258);
+    const auto anchor = search.current_match();
+
+    // Let the worker coalesce or interrupt any number of intermediate scans.
+    // The full scan sees only the final, independently assembled window.
+    source.reset_retained_rows = false;
+    for (int step = 0; step < 48; ++step) {
+        ++source.revision;
+        ++source.identity.row_origin_generation;
+        ++source.identity.content_basis.grid_reflow_generation;
+        ++source.first_retained_ordinal;
+        ++source.end_retained_ordinal;
+        source.identity.grid_size.columns = step % 2 == 0 ? 8 : 4;
+        source.retained_rows = {search_test_row(source.end_retained_ordinal, -1, u"aaaa")};
+        source.active_rows   = {search_test_row(source.end_retained_ordinal + 1U, 0, u"aaaa")};
+        search.update_source(source);
+    }
+    source.reset_retained_rows = true;
+    source.retained_rows.clear();
+    for (auto id = source.first_retained_ordinal + 1U; id <= source.end_retained_ordinal; ++id) {
+        source.retained_rows.push_back(search_test_row(id, -1, id <= 128U ? u"aa----aa" : u"aaaa"));
+    }
+    full.update_source(std::move(source));
+    ok &= check_against_full_scan(search, full, 178);
+    const auto current = search.current_match();
+    ok &= check(anchor && current && current->identity == anchor->identity &&
+                current->public_row == 72 && search.result_state().current_match == 73,
+        "the surviving match follows all evictions and the final clipped projection");
+    return ok;
+}
+
 bool test_active_reset_keeps_structural_search_invalidation()
 {
     term::Terminal_search_controller search;
@@ -482,7 +838,7 @@ bool test_active_reset_keeps_structural_search_invalidation()
     initial.end_retained_ordinal         = 1U;
     initial.reset_retained_rows          = true;
     initial.reset_active_rows            = true;
-    initial.retained_rows.push_back(retained_search_test_row(1U, 0U, u"----a"));
+    initial.retained_rows.push_back(search_test_row(1U, -1, u"----a"));
     initial.active_rows = {
         search_test_row(2U, 0, u"-"),
         search_test_row(3U, 1, u"-"),
@@ -526,7 +882,7 @@ bool test_active_reset_keeps_structural_search_invalidation()
 
     alternate.revision             = 4U;
     alternate.end_retained_ordinal = 2U;
-    alternate.retained_rows.push_back(retained_search_test_row(6U, 1U, u"aaaa"));
+    alternate.retained_rows.push_back(search_test_row(6U, -1, u"aaaa"));
     alternate.active_rows[0] = search_test_row(7U, 0, u"a");
     search.update_source(std::move(alternate));
     ok &= check(search.wait_for_completion_for_testing(std::chrono::seconds(5)),
@@ -772,6 +1128,11 @@ int main()
     ok &= test_active_search_refresh_preserves_retained_prefix_and_navigation();
     ok &= test_active_reset_preserves_retained_matches_with_history_changes();
     ok &= test_history_refresh_tracks_line_fragments_and_evicted_anchors();
+    ok &= test_history_rewrite_invalidates_only_retained_anchors();
+    ok &= test_retained_width_refresh_matches_full_scan();
+    ok &= test_unpublished_results_do_not_choose_a_search_anchor();
+    ok &= test_opening_query_tracks_its_requested_row_during_appends();
+    ok &= test_reflow_during_continuous_history_updates();
     ok &= test_active_reset_keeps_structural_search_invalidation();
     ok &= test_search_row_text_matches_published_snapshot_rows();
     ok &= test_retained_history_ordinal_range_tracks_appends_and_evictions();

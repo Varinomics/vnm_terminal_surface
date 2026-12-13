@@ -1,5 +1,6 @@
 #include "helpers/decode_hex.h"
 #include "helpers/primary_backing_test_config.h"
+#include "helpers/search_worker_barrier.h"
 #include "helpers/test_check.h"
 #include "vnm_terminal/internal/terminal_canvas_fixture_contract.h"
 #include "vnm_terminal/internal/terminal_color_scheme.h"
@@ -21587,6 +21588,246 @@ bool test_flat_ring_public_projection_handle_resolution_policy()
     return ok;
 }
 
+bool test_terminal_search_clipped_gap_padding()
+{
+    std::unique_ptr<term::Terminal_session> session;
+    Scripted_backend* backend = make_session(session);
+    bool ok = check(session->start(launch_config_with_grid(4, 8)).code ==
+        term::Terminal_session_result_code::ACCEPTED, "gap search session starts");
+    // At three columns only the two middle rows retain an occupied space.
+    // The final row's wide cell becomes visible one column before either B.
+    ok &= check(backend->emit_output(QByteArrayLiteral(
+        "A\x1b[5GB\r\nA   B\r\nA \x1b[5GB\r\nA\x1b[3G\xe6\xbc\xa2\r\nx\r\ny\r\nz\r\nq")),
+        "search fixture retains gaps, typed spaces and a wide cell");
+    session->set_search_query(QStringLiteral("A "));
+    ok &= check(session->wait_for_search_completion_for_testing(std::chrono::seconds(5)) &&
+                session->search_result_state().match_count == 4,
+        "spaces and gaps before visible occupied cells are searchable");
+    const auto resize = [
+            &session
+        ](int columns)
+        {
+            return session->resize(QSizeF(columns * 8.0, 64.0), {4, columns}).code ==
+                    term::Terminal_session_result_code::ACCEPTED &&
+                session->wait_for_search_completion_for_testing(std::chrono::seconds(5));
+        };
+    ok &= check(resize(3) && session->search_result_state().match_count == 2,
+        "clipping the cell after a gap removes its padding and keeps typed spaces");
+    ok &= check(resize(4) && session->search_result_state().match_count == 3,
+        "revealing the complete wide cell restores just its interior gap");
+    ok &= check(resize(5) && session->search_result_state().match_count == 4,
+        "revealing the narrow cells restores all interior gaps");
+    ok &= check(resize(3), "search narrows again for a new query");
+    session->set_search_query(QStringLiteral("A  "));
+    ok &= check(session->wait_for_search_completion_for_testing(std::chrono::seconds(5)) &&
+                session->search_result_state().match_count == 1,
+        "a fresh query matches two typed spaces and excludes newly trailing grid fill");
+    return ok;
+}
+
+bool test_terminal_search_rewritten_image_history()
+{
+    std::unique_ptr<term::Terminal_session> session;
+    Scripted_backend* backend = make_session(session);
+    session->set_cell_pixel_size({16, 32});
+    bool ok = check(session->start(launch_config_with_grid(5, 90)).code ==
+        term::Terminal_session_result_code::ACCEPTED, "image history search session starts");
+    ok &= check(backend->emit_output(QByteArrayLiteral(
+        "\x1b[1;89HII\x1b[1;1H\x1bP1;0q\"1;1;1400;32\x1b\\\x1b[5;1H\r\n")),
+        "search fixture retains an image alongside two occurrences");
+    session->set_search_query(QStringLiteral("I"));
+    ok &= check(session->wait_for_search_completion_for_testing(std::chrono::seconds(5)) &&
+                session->search_result_state().match_count == 2 &&
+                session->search_next() && session->search_result_state().current_match == 2,
+        "the second occurrence in retained image history is selected");
+    const auto before = session->latest_render_snapshot();
+    ok &= check(before && term::render_snapshot_row_image(*before, 0) != nullptr,
+        "the retained image is present before lowering the record limit");
+
+    session->set_retained_history_capacity_bytes(1024U * 1024U);
+    ok &= check(session->wait_for_search_completion_for_testing(std::chrono::seconds(5)),
+        "search over rewritten history completes");
+    const auto after = session->latest_render_snapshot();
+    ok &= check(after && term::render_snapshot_row_image(*after, 0) == nullptr &&
+                session->search_result_state().match_count == 2,
+        "the history rewrite drops the oversized image and keeps both occurrences");
+    ok &= check(session->search_result_state().current_match == 1,
+        "a replaced history handle falls back to the first occurrence at the prior row");
+    return ok;
+}
+
+bool test_terminal_search_held_rewritten_image_history()
+{
+    std::unique_ptr<term::Terminal_session> session;
+    Scripted_backend* backend = make_session(session);
+    session->set_cell_pixel_size({16, 32});
+    bool ok = check(session->start(launch_config_with_grid(5, 90)).code ==
+        term::Terminal_session_result_code::ACCEPTED, "held image history search session starts");
+    ok &= check(backend->emit_output(QByteArrayLiteral(
+        "\x1b[1;89HII\x1b[1;1H\x1bP1;0q\"1;1;1400;32\x1b\\\x1b[5;1H\r\n")),
+        "the image row enters history before the hold");
+    const auto tail = session->latest_render_snapshot();
+    ok &= check(tail && tail->viewport.follow_tail && !snapshot_contains_text(*tail, QStringLiteral("II")),
+        "the retained image and occurrences are offscreen");
+    ok &= check(backend->emit_output(QByteArrayLiteral("\x1b[?2026h")),
+        "hold the published source before rewriting the ring");
+    session->set_retained_history_capacity_bytes(1024U * 1024U);
+    session->set_search_query(QStringLiteral("I"));
+    ok &= check(session->wait_for_search_idle_for_testing(std::chrono::seconds(5)),
+        "the held retained search finishes");
+    (void)session->process_search_events();
+    const auto held = session->latest_render_snapshot();
+    const auto state = session->search_result_state().status;
+    ok &= check(held && ((state == term::Terminal_search_result_status::SOURCE_UNAVAILABLE &&
+            !snapshot_contains_text(*held, QStringLiteral("II"))) ||
+        (state == term::Terminal_search_result_status::MATCH &&
+            snapshot_contains_text(*held, QStringLiteral("II")) &&
+            term::render_snapshot_row_image(*held, 0) != nullptr)),
+        "a held reveal cannot expose the rewritten retained row without its published image");
+    ok &= check(backend->emit_output(QByteArrayLiteral("\x1b[?2026l")) &&
+                session->wait_for_search_completion_for_testing(std::chrono::seconds(5)) &&
+                session->search_result_state().match_count == 2 && session->search_next(),
+        "release permits searching the rewritten image row");
+    const auto released = session->latest_render_snapshot();
+    ok &= check(released && snapshot_contains_text(*released, QStringLiteral("II")) &&
+                term::render_snapshot_row_image(*released, 0) == nullptr,
+        "the released row keeps its text after the image is dropped");
+    return ok;
+}
+
+enum class Held_search_image
+{
+    NEW_IMAGE,
+    UNCHANGED,
+    RETIRED,
+};
+
+bool test_terminal_search_held_active_image(Held_search_image image)
+{
+    std::unique_ptr<term::Terminal_session> session;
+    Scripted_backend* backend = make_session(session);
+    session->set_cell_pixel_size({16, 32});
+    bool ok = check(session->start(launch_config_with_grid(2, 24)).code ==
+        term::Terminal_session_result_code::ACCEPTED, "held active image search session starts");
+    ok &= check(backend->emit_output(QByteArrayLiteral(
+            "history-first\r\nhistory-second\r\nactive-needle\r\nsafe-tail")),
+        "publish a searchable active row with empty cells after the occurrence");
+    const QByteArray placement = QByteArrayLiteral("\x1b[1;17H\x1bP1;0q\"1;1;16;16\x1b\\");
+    if (image != Held_search_image::NEW_IMAGE) {
+        ok &= check(backend->emit_output(placement), "publish a safe image before the hold");
+    }
+    ok &= check(session->scroll_viewport_lines(2).action ==
+        term::Terminal_viewport_scroll_action::VIEWPORT_MOVED,
+        "publish a history viewport away from the active occurrence");
+    ok &= check(backend->emit_output(QByteArrayLiteral("\x1b[?2026h")), "hold the published rows");
+    if (image == Held_search_image::NEW_IMAGE) {
+        ok &= check(backend->emit_output(placement),
+            "a held image changes only the blank cells after the occurrence");
+    }
+    else
+    if (image == Held_search_image::RETIRED) {
+        ok &= check(backend->emit_output(QByteArrayLiteral("\x1b[2;1H\r\n")),
+            "retire the published image row during the hold");
+    }
+    session->set_search_query(QStringLiteral("active-needle"));
+    ok &= check(session->wait_for_search_idle_for_testing(std::chrono::seconds(5)),
+        "the held active search finishes");
+    (void)session->process_search_events();
+    const auto held = session->latest_render_snapshot();
+    if (image == Held_search_image::NEW_IMAGE) {
+        const auto status = session->search_result_state().status;
+        ok &= check(held && term::render_snapshot_row_image(*held, 0) == nullptr &&
+                    term::render_snapshot_row_image(*held, 1) == nullptr &&
+                    status == term::Terminal_search_result_status::SOURCE_UNAVAILABLE,
+            "an active match cannot expose an image first placed during the hold");
+    }
+    else {
+        ok &= check(held && snapshot_contains_text(*held, QStringLiteral("active-needle")) &&
+                    term::render_snapshot_row_image(*held, 1) != nullptr && session->search_next(),
+            "unchanged published images can be revealed and navigated after active or retained lookup");
+    }
+    ok &= check(backend->emit_output(QByteArrayLiteral("\x1b[?2026l")) &&
+                session->wait_for_search_completion_for_testing(std::chrono::seconds(5)) &&
+                session->search_next(),
+        "the released occurrence can be revealed");
+    const auto released = session->latest_render_snapshot();
+    ok &= check(released && snapshot_contains_text(*released, QStringLiteral("active-needle")) &&
+                (term::render_snapshot_row_image(*released, 0) != nullptr ||
+                 term::render_snapshot_row_image(*released, 1) != nullptr),
+        "the held image is present after release");
+    return ok;
+}
+
+bool test_terminal_search_retirement_across_history_rewrite()
+{
+    struct retirement_case_t
+    {
+        bool retire_first;
+        bool synchronized;
+        bool clear_history;
+    };
+    const retirement_case_t cases[] = {
+        {true,  false, false},
+        {false, false, false},
+        {true,  true,  false},
+        {false, true,  false},
+        {false, false, true },
+        {false, true,  true },
+    };
+
+    bool ok = true;
+    for (const auto& [retire_first, synchronized, clear_history] : cases) {
+        std::unique_ptr<term::Terminal_session> session;
+        Scripted_backend* backend = make_session(session);
+        session->set_cell_pixel_size({16, 32});
+        ok &= check(session->start(launch_config_with_grid(5, 90)).code ==
+            term::Terminal_session_result_code::ACCEPTED, "retirement search session starts");
+        ok &= check(backend->emit_output(QByteArrayLiteral(
+            "\x1bP1;0q\"1;1;1400;32\x1b\\\x1b[2;1HII\x1b[5;1H\r\n")),
+            "an image enters history while both occurrences stay on the first active row");
+        session->set_search_query(QStringLiteral("I"));
+        ok &= check(session->wait_for_search_completion_for_testing(std::chrono::seconds(5)) &&
+                    session->search_result_state().match_count == 2 &&
+                    session->search_next() && session->search_result_state().current_match == 2,
+            "select the second active occurrence before the two updates");
+
+        vnm_terminal::test_helpers::Search_worker_barrier barrier;
+        if (!check(barrier.started(), "the worker is blocked before the two updates")) {
+            return false;
+        }
+        if (synchronized) {
+            ok &= check(backend->emit_output(QByteArrayLiteral("\x1b[?2026h")),
+                "hold the public search source while rewriting");
+        }
+        if (retire_first) {
+            ok &= check(backend->emit_output(QByteArrayLiteral("\r\n")), "retire before rewriting");
+        }
+        session->set_retained_history_capacity_bytes(1024U * 1024U);
+        if (clear_history) {
+            ok &= check(backend->emit_output(QByteArrayLiteral("\x1b[3J")),
+                "clearing history restarts ordinals before retirement");
+        }
+        if (!retire_first) {
+            ok &= check(backend->emit_output(QByteArrayLiteral("\r\n")), "retire after rewriting");
+        }
+        if (synchronized) {
+            ok &= check(session->search_result_state().current_match == 2,
+                "a held rewrite preserves the last published occurrence");
+            ok &= check(backend->emit_output(QByteArrayLiteral("\x1b[?2026l")),
+                "publish the held source changes");
+        }
+        barrier.release();
+        ok &= check(session->wait_for_search_completion_for_testing(std::chrono::seconds(5)) &&
+                    session->search_result_state().match_count == 2,
+            "both matches survive the coalesced retirement and image rewrite");
+        ok &= check(session->search_result_state().current_match == (retire_first ? 1 : 2),
+            retire_first
+                ? "an active occurrence retired before the rewrite loses its identity"
+                : "an active occurrence retired after the rewrite keeps its identity");
+    }
+    return ok;
+}
+
 bool test_terminal_search_scrollback_navigation_and_eviction()
 {
     std::unique_ptr<term::Terminal_session> session;
@@ -24087,6 +24328,13 @@ int main(int argc, char** argv)
     ok &= test_resize_transactions();
     ok &= test_metrics_driven_resize_controller();
     ok &= test_metrics_driven_resize_interleaves_with_output();
+    ok &= test_terminal_search_clipped_gap_padding();
+    ok &= test_terminal_search_rewritten_image_history();
+    ok &= test_terminal_search_held_rewritten_image_history();
+    ok &= test_terminal_search_held_active_image(Held_search_image::NEW_IMAGE);
+    ok &= test_terminal_search_held_active_image(Held_search_image::UNCHANGED);
+    ok &= test_terminal_search_held_active_image(Held_search_image::RETIRED);
+    ok &= test_terminal_search_retirement_across_history_rewrite();
     ok &= test_terminal_search_scrollback_navigation_and_eviction();
     ok &= test_terminal_search_refresh_preserves_current_match();
     ok &= test_terminal_search_spinner_refresh_preserves_matches();

@@ -1249,8 +1249,9 @@ private:
                                                            m_queued_search_retained_range;
     std::optional<terminal_search_source_identity_t>
                                                            m_queued_search_source_identity;
+    std::vector<std::uint64_t>                             m_queued_search_active_image_revisions;
     std::uint64_t                                          m_search_source_revision = 0U;
-    bool                                                   m_search_retained_reset_pending = false;
+    std::optional<std::uint64_t>                           m_pending_search_rewrite_end;
     bool                                                   m_search_reveal_pending = false;
     std::shared_ptr<const Terminal_render_snapshot>        m_unrendered_render_snapshot_dirty_basis;
     std::optional<Terminal_synchronized_output_scroll_policy>

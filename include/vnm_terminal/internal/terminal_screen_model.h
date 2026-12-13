@@ -760,11 +760,13 @@ public:
         Terminal_search_row_text&      out_text) const;
     // Emits the row in its stored geometry. Retained rows preserve this compact
     // source so capability-owned consumers can project later geometry without
-    // revisiting the full model.
+    // revisiting the full model. The optional revision identifies the
+    // active row's image for a later reveal, or zero when absent.
     bool search_source_row_text(
         Terminal_buffer_id             buffer_id,
         int                            logical_row,
-        Terminal_search_row_text&      out_text) const;
+        Terminal_search_row_text&      out_text,
+        std::uint64_t*                 out_active_image_revision = nullptr) const;
     void discard_retained_lookup_cache_for_testing() const;
     bool retained_history_storage_allocated_for_testing() const;
     Terminal_retained_line_provenance retained_line_provenance_for_testing(
@@ -1026,6 +1028,9 @@ private:
         const screen_buffer_state_t& active_grid_state() const;
         bool retained_history_empty() const;
         int retained_history_size() const;
+        std::optional<Terminal_history_row_record> decode_retained_history_record(
+            std::size_t                              index,
+            Terminal_history_row_record_image_decode image_decode) const;
         std::optional<retained_row_record_t> materialize_retained_history_record(
             std::size_t                              index,
             Terminal_history_row_record_image_decode image_decode) const;
@@ -1757,7 +1762,8 @@ private:
         Terminal_buffer_id             buffer_id,
         int                            logical_row,
         bool                           current_geometry,
-        Terminal_search_row_text&      out_text) const;
+        Terminal_search_row_text&      out_text,
+        std::uint64_t*                 out_active_image_revision) const;
 
     std::optional<std::vector<Cell>> logical_row_cells(
         Terminal_buffer_id             buffer_id,
