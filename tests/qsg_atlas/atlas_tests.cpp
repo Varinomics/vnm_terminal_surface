@@ -9917,6 +9917,9 @@ bool test_canvas_instance_uploads(QRhi& rhi)
 {
     using Bridge = term::VNM_TerminalCanvas_render_bridge;
 
+    // The offscreen platform defaults to the software scene graph even when
+    // the test supplies a native QRhi device.
+    QQuickWindow::setSceneGraphBackend(QStringLiteral("rhi"));
     QQuickRenderControl control;
     QQuickWindow window(&control);
     window.setGeometry(0, 0, 96, 96);
