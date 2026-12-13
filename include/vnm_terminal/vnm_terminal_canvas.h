@@ -173,6 +173,7 @@ private:
         std::shared_ptr<const vnm_terminal::internal::Terminal_render_snapshot> native_snapshot);
     void bind_window_signals(QQuickWindow* window);
     void bind_screen_signals(QScreen* screen);
+    void refresh_font_metrics();
     void refresh_render_state();
     void refresh_render_status();
     void refresh_cursor_blink(bool was_enabled);
