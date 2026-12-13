@@ -37,11 +37,12 @@ Changing it rescans the existing query; case-insensitive matches retain the
 original terminal cell spans, including wide cells.
 
 Query evaluation runs asynchronously. Submitting a non-empty query or changing
-its case mode publishes `SEARCHING` immediately; match counts, navigation, and
-visible overlays become available only after the completion for the latest
-query, case mode, and
-published-content generation is accepted. Rapid edits coalesce, and stale
-completions are ignored.
+its case mode publishes `SEARCHING` immediately. Rapid edits coalesce. As
+output arrives, the worker can finish a scan privately and apply compatible
+appends, evictions, and active-row edits. Counts, navigation, and highlights
+become available only when the session accepts a complete result for the
+latest query, case mode, and published content. Intermediate results cannot
+choose the first match or replace the last accepted match during a refresh.
 
 Once a query is complete, ordinary active-grid updates refresh its dirty rows
 within the content publication. Counts, navigation, and highlights stay usable
@@ -51,6 +52,11 @@ line handles; unchanged matches are retained, not painted from stale content.
 This work is bounded by the active grid and does not scan retained history.
 History changes, buffer changes, resets, and reflow still use the asynchronous
 completion boundary above.
+
+After a width change, search can reuse a retained row's matches when the same
+complete cells and column spans remain searchable. Clipping a cell also hides
+any gap before it that becomes trailing fill. Spaces written into cells remain
+searchable while those cells are in view.
 
 The observable result properties are:
 
@@ -96,10 +102,14 @@ the compact corpus from the last safe content publication. Completed visible
 highlights and navigation are republished over that same safe snapshot.
 Revealing an offscreen match materializes at most one viewport from live
 backing, and only after every row handle, including its content generation,
-exactly matches the published corpus. This proof applies equally to retained
-and active-grid rows; the location of the last safe content viewport is not
-treated as evidence that a match is visible. The snapshot is mapped back to
-published coordinates and metadata, so hidden rows cannot enter it. A
+exactly matches the published corpus. A rewritten retained row loses that
+proof even if its text is unchanged. For rows that were active at publication,
+the image revision, styles and hyperlink identities of occupied cells must
+also match, including styled spaces and rows that have since entered history.
+Search verifies that the current public viewport actually shows the match
+before reusing it for a reveal. A newly materialized viewport uses the
+published coordinates and mouse source. Its style and hyperlink tables include
+only the default style and entries used by verified rows. A
 successfully revealed viewport remains the release-visible viewport unless a
 newer accepted viewport, input, query, or navigation action supersedes it. If no
 safe source has been published, or eviction, reset, reflow, or mutation

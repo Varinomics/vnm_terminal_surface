@@ -1,4 +1,5 @@
 #include "helpers/test_check.h"
+#include "vnm_terminal/font_metrics.h"
 #include "vnm_terminal/terminal_canvas_frame.h"
 #include "vnm_terminal/terminal_canvas_appearance.h"
 #include "vnm_terminal/internal/vnm_terminal_canvas_render_bridge.h"
@@ -11,6 +12,9 @@
 #include <QImage>
 #include <QMetaObject>
 #include <QPointer>
+#include <QQuickRenderTarget>
+#include <QQuickWindow>
+#include <QScreen>
 #include <QTimer>
 #include <array>
 #include <cstdint>
@@ -66,6 +70,69 @@ std::shared_ptr<vnm_terminal::Terminal_canvas_frame> make_text_frame(
         });
     }
     return frame;
+}
+
+bool test_canvas_font_and_frame_geometry()
+{
+    QImage target_image(64, 64, QImage::Format_ARGB32_Premultiplied);
+    auto target = QQuickRenderTarget::fromPaintDevice(&target_image);
+    QQuickWindow window;
+    window.setRenderTarget(target);
+    VNM_TerminalCanvas canvas(window.contentItem());
+    const auto frame = make_frame(101U);
+    if (!check(canvas.set_canvas_frame(frame), "local font geometry accepts a frame")) {
+        return false;
+    }
+
+    const auto matches_local_font = [&] {
+        const auto metrics = vnm_terminal::cell_metrics_for_font(
+            canvas.font_family(),
+            canvas.font_size(),
+            window.effectiveDevicePixelRatio(),
+            vnm_terminal::Font_advance_policy::ADJUST_FONT_SIZE,
+            window.screen()->logicalDotsPerInch());
+        return
+            canvas.implicitWidth()  == canvas.columns() * metrics.width &&
+            canvas.implicitHeight() == canvas.rows()    * metrics.height;
+    };
+    bool ok = check(matches_local_font(), "local grid uses the public adjusted font metrics");
+    const auto generation = canvas.frame_generation();
+    canvas.set_authoritative_cell_metrics_enabled(true);
+    canvas.set_font_size(23.0);
+    ok &= check(
+        canvas.implicitWidth()    == frame->content_width  &&
+        canvas.implicitHeight()   == frame->content_height &&
+        canvas.frame_generation() == generation,
+        "font changes keep the installed frame and its authoritative extent");
+
+    frame->columns        = 16;
+    frame->cell_width     = 11.5;
+    frame->cell_height    = 22.5;
+    frame->content_width  = frame->columns * frame->cell_width + 0.5;
+    frame->content_height = frame->rows    * frame->cell_height + 0.5;
+    ok &= check(
+        canvas.set_canvas_frame(frame)                    &&
+        canvas.frame_generation() != generation           &&
+        canvas.implicitWidth()    == frame->content_width &&
+        canvas.implicitHeight()   == frame->content_height,
+        "a new installation updates both authoritative extents even at the same sequence");
+    canvas.set_authoritative_cell_metrics_enabled(false);
+    ok &= check(matches_local_font(), "local geometry uses the changed font and current grid");
+
+    target.setDevicePixelRatio(1.25);
+    window.setRenderTarget(target);
+    ok &= check(canvas.set_canvas_frame(frame) && matches_local_font(),
+        "a changed render target uses fractional device scaling on the next frame");
+    canvas.set_font_family(QStringLiteral("monospace"));
+    ok &= check(matches_local_font(), "a family change updates local geometry");
+    canvas.set_font_family({});
+    ok &= check(matches_local_font(), "an empty family returns to the bundled font");
+    ok &= check(
+        canvas.set_canvas_frame({})    &&
+        canvas.implicitWidth()  == 0.0 &&
+        canvas.implicitHeight() == 0.0,
+        "clearing a frame clears both extents");
+    return ok;
 }
 
 bool test_projected_coverage_colors_and_optional_selector_admission()
@@ -842,6 +909,7 @@ int main(int argc, char** argv)
     QGuiApplication application(argc, argv);
     bool            ok = true;
     ok &= test_frame_contract_and_text_bounds();
+    ok &= test_canvas_font_and_frame_geometry();
     ok &= test_projected_coverage_colors_and_optional_selector_admission();
     ok &= test_wide_styles_require_coherent_admission_and_color_references();
     ok &= test_content_extent_properties_and_atomic_lifecycle();

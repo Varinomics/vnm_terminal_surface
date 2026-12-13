@@ -291,6 +291,7 @@ public:
     terminal_grid_size_t grid_size() const;
     std::uint64_t last_processed_sequence() const;
     bool has_selection() const;
+    bool has_selection_visual_lease() const;
     Terminal_selection_result selected_text() const;
     Terminal_selection_anchor_domain selection_anchor_domain() const;
     std::optional<terminal_selection_visual_lease_t> selection_visual_lease() const;
@@ -1248,8 +1249,9 @@ private:
                                                            m_queued_search_retained_range;
     std::optional<terminal_search_source_identity_t>
                                                            m_queued_search_source_identity;
+    std::vector<Terminal_search_row_presentation>          m_queued_search_active_presentations;
     std::uint64_t                                          m_search_source_revision = 0U;
-    bool                                                   m_search_retained_reset_pending = false;
+    std::optional<std::uint64_t>                           m_pending_search_rewrite_end;
     bool                                                   m_search_reveal_pending = false;
     std::shared_ptr<const Terminal_render_snapshot>        m_unrendered_render_snapshot_dirty_basis;
     std::optional<Terminal_synchronized_output_scroll_policy>

@@ -5,7 +5,10 @@
 #include "vnm_terminal/internal/terminal_color_scheme.h"
 #include "vnm_terminal/internal/terminal_graphic_geometry.h"
 #include "vnm_terminal/internal/vnm_terminal_font.h"
+#include "vnm_terminal/internal/vnm_terminal_canvas_render_bridge.h"
 #include "vnm_terminal/internal/vnm_terminal_surface_render_bridge.h"
+#include "vnm_terminal/terminal_canvas_frame.h"
+#include "vnm_terminal/vnm_terminal_canvas.h"
 #include "vnm_terminal/vnm_terminal_surface.h"
 #include "helpers/test_check.h"
 
@@ -17,6 +20,7 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QEventLoop>
+#include <QEvent>
 #include <QFile>
 #include <QFont>
 #include <QFontDatabase>
@@ -35,11 +39,15 @@
 #include <QMetaObject>
 #include <QPainter>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <QScreen>
 #include <QSemaphore>
 #include <QTextLayout>
 #include <QTextOption>
+#include <QQuickGraphicsDevice>
 #include <QQuickItem>
+#include <QQuickRenderControl>
+#include <QQuickRenderTarget>
 #include <QQuickWindow>
 #include <QRawFont>
 #include <QRectF>
@@ -9517,6 +9525,8 @@ bool test_atlas_sparse_buffer_planner()
                 }
                 ok &= check(submitted == bytes,
                     "applying emitted ranges reconstructs the complete submitted logical frame");
+                ok &= check(plan.commit.valid && plan.commit.bytes == submitted,
+                    "the next comparison uses exactly the bytes reconstructed by the uploads");
                 planner.commit(plan);
             }
             input.dirty_row_ranges.clear();
@@ -9903,6 +9913,229 @@ bool test_atlas_native_dynamic_buffer_sequence(QRhi& rhi, bool sparse_row)
     return ok;
 }
 
+bool test_canvas_instance_uploads(QRhi& rhi)
+{
+    using Bridge = term::VNM_TerminalCanvas_render_bridge;
+
+    // The offscreen platform defaults to the software scene graph even when
+    // the test supplies a native QRhi device.
+    QQuickWindow::setSceneGraphBackend(QStringLiteral("rhi"));
+    QQuickRenderControl control;
+    QQuickWindow window(&control);
+    window.setGeometry(0, 0, 96, 96);
+    window.setGraphicsDevice(QQuickGraphicsDevice::fromRhi(&rhi));
+    if (!check(control.initialize() && control.rhi() == &rhi,
+            "offscreen canvas uses the native buffer test device"))
+    {
+        return false;
+    }
+
+    std::unique_ptr<QRhiTexture> color(rhi.newTexture(
+        QRhiTexture::RGBA8, window.size(), 1,
+        QRhiTexture::RenderTarget | QRhiTexture::UsedAsTransferSource));
+    std::unique_ptr<QRhiRenderBuffer> depth(rhi.newRenderBuffer(
+        QRhiRenderBuffer::DepthStencil, window.size(), 1));
+    if (!check(color->create() && depth->create(), "canvas attachments create")) {
+        return false;
+    }
+    QRhiTextureRenderTargetDescription description(QRhiColorAttachment(color.get()));
+    description.setDepthStencilBuffer(depth.get());
+    std::unique_ptr<QRhiTextureRenderTarget> target(rhi.newTextureRenderTarget(description));
+    std::unique_ptr<QRhiRenderPassDescriptor> pass(target->newCompatibleRenderPassDescriptor());
+    target->setRenderPassDescriptor(pass.get());
+    if (!check(target->create(), "canvas readback target creates")) {
+        return false;
+    }
+    window.setRenderTarget(QQuickRenderTarget::fromRhiRenderTarget(target.get()));
+    VNM_TerminalCanvas canvas(window.contentItem());
+    canvas.setSize(window.size());
+    canvas.set_authoritative_cell_metrics_enabled(true);
+    const auto cleanup = qScopeGuard([&] {
+        control.invalidate();
+        window.setRenderTarget({});
+    });
+
+    auto frame = std::make_shared<vnm_terminal::Terminal_canvas_frame>();
+    frame->rows                   = 3;
+    frame->columns                = 8;
+    frame->cell_width             = 12.0;
+    frame->cell_height            = 24.0;
+    frame->content_width          = frame->columns * frame->cell_width;
+    frame->content_height         = frame->rows    * frame->cell_height;
+    frame->sequence               = 1701U;
+    frame->publication_generation = 1U;
+    frame->row_origin_generation  = 1U;
+    frame->styles.emplace_back();
+    for (int row = 0; row < frame->rows; ++row) {
+        for (int column = 0; column < frame->columns; ++column) {
+            frame->cells.push_back({row, column, 1, 0U,
+                column == 0 ? QStringLiteral("W") : QStringLiteral("A")});
+        }
+    }
+
+    bool ok = true;
+    const auto recorder = Bridge::qsg_atlas_recorder(canvas);
+    term::Qsg_atlas_frame_report report;
+    const auto install = [&] {
+        const auto previous = canvas.frame_generation();
+        ok &= check(canvas.set_canvas_frame(frame) && canvas.frame_generation() != previous,
+            "each canvas installation advances its generation");
+    };
+    const auto draw = [&](bool expect_commit = true) {
+        control.polishItems();
+        control.beginFrame();
+        control.sync();
+        control.render();
+        QRhiReadbackResult pixels;
+        auto* updates = rhi.nextResourceUpdateBatch();
+        updates->readBackTexture(color.get(), &pixels);
+        control.commandBuffer()->resourceUpdate(updates);
+        control.endFrame();
+        QCoreApplication::sendPostedEvents(&canvas, QEvent::MetaCall);
+        report = recorder->snapshot();
+        ok &= check(pixels.pixelSize == window.size() && !pixels.data.isEmpty() && report.drew &&
+                report.prepared_canvas_frame_generation == canvas.frame_generation() &&
+                report.prepared_generation_committed == expect_commit,
+            "the offscreen draw prepares the installed canvas and returns its pixels");
+        if (expect_commit) {
+            ok &= check(report.rendered_snapshot == Bridge::render_snapshot(canvas) &&
+                    report.render_canvas_frame_generation == canvas.frame_generation() &&
+                    canvas.rendered_frame_generation() == canvas.frame_generation() &&
+                    canvas.rendered_publication_generation() == frame->publication_generation &&
+                    canvas.rendered_frame_sequence() == frame->sequence,
+                "the draw and queued presentation status acknowledge the installed generation");
+        }
+        return pixels.data;
+    };
+
+    install();
+    const auto initial = draw();
+    const auto& glyphs = report.render.glyph_buffer;
+    ok &= check(glyphs.full_upload && glyphs.uploaded_bytes > 0,
+        "a fresh canvas seeds its glyph buffer");
+
+    install();
+    frame->cells[11].text = QStringLiteral("W");
+    ok &= check(draw() == initial && glyphs.skipped_upload && glyphs.uploaded_bytes == 0,
+        "the repeated installation keeps its own text and reuses the resident glyph bytes");
+
+    ++frame->sequence;
+    ++frame->publication_generation;
+    install();
+    const auto edited = draw();
+    ok &= check(edited != initial && glyphs.partial_upload && glyphs.uploaded_bytes > 0 &&
+            glyphs.uploaded_bytes <= glyphs.instance_bytes * report.render.glyph_text_row_capacity &&
+            !report.render.coverage_texture_uploaded,
+        "one warm cell changes pixels with at most one row of glyph uploads");
+
+    QImage tile(12, 24, QImage::Format_RGBA8888_Premultiplied);
+    tile.fill(Qt::red);
+    frame->images.emplace().rows.push_back({0, 2, 12, 24, 1U, tile});
+    install();
+    const auto red = draw();
+    frame->images->rows.front().pixels.fill(Qt::green);
+    install();
+    const auto green = draw();
+    ok &= check(red != edited && green != red && report.render.images.uploaded_bytes > 0 &&
+            glyphs.skipped_upload,
+        "a changed image with the same sender revision reaches the target independently of text");
+
+    ++frame->sequence;
+    frame->images.reset();
+    frame->cells[11].text = QStringLiteral("Q");
+    term::qsg_atlas_fail_resource_prepare_for_snapshot_sequence_for_testing(frame->sequence);
+    const auto committed = canvas.rendered_frame_generation();
+    install();
+    const auto failed = draw(false);
+    term::qsg_atlas_clear_resource_prepare_failure_for_testing();
+    ok &= check(failed == green && glyphs.uploaded_bytes == 0 &&
+            !report.coverage_upload_recorded &&
+            report.render_canvas_frame_generation == committed &&
+            canvas.rendered_frame_generation() == committed,
+        "a rejected glyph insertion preserves the preceding pixels without updating coverage");
+    install();
+    const auto recovered = draw();
+    ok &= check(recovered != edited && recovered != green && glyphs.full_upload &&
+            report.render.coverage_texture_uploaded,
+        "retrying a new glyph after rejection refreshes the buffer and the glyph atlas");
+
+    frame->cells[11].text = QStringLiteral("W");
+    install();
+    ok &= check(draw() == edited && !report.coverage_upload_recorded,
+        "inserting a glyph leaves previously resident text unchanged");
+    frame->cells[11].text = QStringLiteral("Q");
+    ++frame->rows;
+    frame->content_height += frame->cell_height;
+    frame->cells.push_back({3, 0, 1, 0U, QStringLiteral("A")});
+    install();
+    const auto grown = draw();
+    ok &= check(grown != recovered && glyphs.buffer_recreated_upload && glyphs.full_upload,
+        "growth seeds the replacement glyph buffer");
+    ok &= check(canvas.set_canvas_frame({}), "canvas ownership clears");
+    install();
+    ok &= check(draw() == grown && glyphs.full_upload,
+        "a new owner seeds its own buffer even when all pixels match");
+
+    // The resized font still fits the same atlas page. A rejected font change
+    // must not write new glyphs over the slots of the committed font.
+    const auto previous_epoch = report.cache.epoch;
+    const auto previous_page  = report.cache.page_size;
+    canvas.set_font_size(36.0);
+    ++frame->sequence;
+    frame->rows        = 2;
+    frame->columns     = 4;
+    frame->cell_width  = 24.0;
+    frame->cell_height = 48.0;
+    frame->cells.clear();
+    for (int i = 0; i < 8; ++i) {
+        frame->cells.push_back({i / 4, i % 4, 1, 0U,
+            QString(1, QChar(static_cast<char16_t>('A' + i)))});
+    }
+    term::qsg_atlas_fail_resource_prepare_for_snapshot_sequence_for_testing(frame->sequence);
+    install();
+    const auto rejected_epoch = draw(false);
+    term::qsg_atlas_clear_resource_prepare_failure_for_testing();
+    ok &= check(rejected_epoch == grown && !report.coverage_upload_recorded,
+        "a failed replacement keeps the old epoch drawable without submitting new coverage");
+    install();
+    const auto large = draw();
+    ok &= check(large != grown && report.cache.epoch != previous_epoch &&
+            report.cache.page_size == previous_page && report.coverage_upload_recorded,
+        "a new font epoch refreshes coverage even at the same page dimensions");
+
+    // Insert several new slots per frame until the original page fills. A
+    // replay must render every batch identically, including after growth.
+    const int original_pages = report.cache.page_count;
+    const auto original_cells = frame->cells;
+    std::vector<std::pair<std::vector<vnm_terminal::Terminal_canvas_cell>, QByteArray>> batches;
+    for (int block = 0; block < 16 && report.cache.page_count == original_pages; ++block) {
+        const int first = (block < 8 ? 0x00c0 : 0x0410) + (block % 8) * 8;
+        for (int i = 0; i < 8; ++i) {
+            frame->cells[i].text = QString(1, QChar(static_cast<char16_t>(first + i)));
+        }
+        ++frame->sequence;
+        install();
+        batches.emplace_back(frame->cells, draw());
+        ok &= check(report.coverage_upload_recorded && report.warm_lazy.lazy_inserts > 1,
+            "a batch of new glyphs reaches the atlas");
+    }
+    ok &= check(report.cache.page_count > original_pages,
+        "distinct visible glyphs exercise texture array growth");
+    for (const auto& [cells, pixels] : batches) {
+        frame->cells = cells;
+        ++frame->sequence;
+        install();
+        ok &= check(draw() == pixels && !report.coverage_upload_recorded,
+            "all newly appended glyph slots survive growth and replay");
+    }
+    frame->cells = original_cells;
+    ++frame->sequence;
+    install();
+    ok &= check(draw() == large && !report.coverage_upload_recorded,
+        "the original glyphs remain available after the array grows");
+    return ok;
+}
+
 int test_atlas_native_dynamic_buffers(const char* backend)
 {
     std::unique_ptr<QRhi> rhi;
@@ -9926,6 +10159,7 @@ int test_atlas_native_dynamic_buffers(const char* backend)
         << " frames_in_flight=" << rhi->resourceLimit(QRhi::FramesInFlight) << '\n';
     bool ok = test_atlas_native_dynamic_buffer_sequence(*rhi, false);
     ok &= test_atlas_native_dynamic_buffer_sequence(*rhi, true);
+    ok &= test_canvas_instance_uploads(*rhi);
     return ok ? 0 : 1;
 }
 

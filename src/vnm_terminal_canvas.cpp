@@ -16,6 +16,7 @@
 
 #include <QColor>
 #include <QFont>
+#include <QGuiApplication>
 #include <QQuickWindow>
 #include <QScreen>
 #include <QThread>
@@ -422,7 +423,8 @@ struct VNM_TerminalCanvas::Private
     std::shared_ptr<const vnm_terminal::Terminal_canvas_frame> frame;
     std::shared_ptr<const term::Terminal_render_snapshot>      snapshot;
     QFont                                                       render_font;
-    term::Qt_grid_metrics_provider                              metrics_provider;
+    std::optional<QFont>                                        application_font;
+    term::terminal_cell_metrics_t                               font_metrics;
     term::terminal_cell_metrics_t                               cell_metrics;
     std::shared_ptr<term::Qsg_atlas_recorder>                   recorder =
         std::make_shared<term::Qsg_atlas_recorder>();
@@ -536,6 +538,11 @@ VNM_TerminalCanvas::VNM_TerminalCanvas(QQuickItem* parent)
         this,
         &VNM_TerminalCanvas::refresh_render_status,
         Qt::QueuedConnection);
+    connect(qGuiApp, &QGuiApplication::fontDatabaseChanged, this, [this] {
+        // A newly available face can replace a fallback without changing the requested font.
+        m_private->application_font.reset();
+    });
+    bind_window_signals(window());
     refresh_render_state();
 }
 
@@ -546,12 +553,13 @@ VNM_TerminalCanvas::~VNM_TerminalCanvas()
     QObject::disconnect(m_private->screen_physical_dpi_changed_connection);
 }
 
-#define VNM_SET_CANVAS_APPEARANCE_PROPERTY(current, value, changed) \
+#define VNM_SET_CANVAS_FONT_PROPERTY(current, value, changed) \
     do { \
         if (current == value) { \
             return; \
         } \
         current = value; \
+        m_private->font_metrics = {}; \
         emit changed(); \
         refresh_render_state(); \
     } while (false)
@@ -563,7 +571,7 @@ QString VNM_TerminalCanvas::font_family() const
 
 void VNM_TerminalCanvas::set_font_family(const QString& font_family)
 {
-    VNM_SET_CANVAS_APPEARANCE_PROPERTY(m_font_family, font_family, font_family_changed);
+    VNM_SET_CANVAS_FONT_PROPERTY(m_font_family, font_family, font_family_changed);
 }
 
 QString VNM_TerminalCanvas::font_style() const
@@ -573,7 +581,7 @@ QString VNM_TerminalCanvas::font_style() const
 
 void VNM_TerminalCanvas::set_font_style(const QString& font_style)
 {
-    VNM_SET_CANVAS_APPEARANCE_PROPERTY(m_font_style, font_style, font_style_changed);
+    VNM_SET_CANVAS_FONT_PROPERTY(m_font_style, font_style, font_style_changed);
 }
 
 int VNM_TerminalCanvas::font_weight() const
@@ -584,7 +592,7 @@ int VNM_TerminalCanvas::font_weight() const
 void VNM_TerminalCanvas::set_font_weight(int font_weight)
 {
     const int normalized = std::clamp(font_weight, 1, 1000);
-    VNM_SET_CANVAS_APPEARANCE_PROPERTY(m_font_weight, normalized, font_weight_changed);
+    VNM_SET_CANVAS_FONT_PROPERTY(m_font_weight, normalized, font_weight_changed);
 }
 
 bool VNM_TerminalCanvas::font_italic() const
@@ -594,8 +602,10 @@ bool VNM_TerminalCanvas::font_italic() const
 
 void VNM_TerminalCanvas::set_font_italic(bool font_italic)
 {
-    VNM_SET_CANVAS_APPEARANCE_PROPERTY(m_font_italic, font_italic, font_italic_changed);
+    VNM_SET_CANVAS_FONT_PROPERTY(m_font_italic, font_italic, font_italic_changed);
 }
+
+#undef VNM_SET_CANVAS_FONT_PROPERTY
 
 qreal VNM_TerminalCanvas::font_size() const
 {
@@ -610,7 +620,8 @@ void VNM_TerminalCanvas::set_font_size(qreal font_size)
     {
         return;
     }
-    m_font_size = normalized;
+    m_font_size             = normalized;
+    m_private->font_metrics = {};
     emit font_size_changed();
     refresh_render_state();
 }
@@ -622,12 +633,13 @@ bool VNM_TerminalCanvas::authoritative_cell_metrics_enabled() const
 
 void VNM_TerminalCanvas::set_authoritative_cell_metrics_enabled(bool enabled)
 {
-    VNM_SET_CANVAS_APPEARANCE_PROPERTY(
-        m_authoritative_cell_metrics_enabled, enabled,
-        authoritative_cell_metrics_enabled_changed);
+    if (m_authoritative_cell_metrics_enabled == enabled) {
+        return;
+    }
+    m_authoritative_cell_metrics_enabled = enabled;
+    emit authoritative_cell_metrics_enabled_changed();
+    refresh_render_state();
 }
-
-#undef VNM_SET_CANVAS_APPEARANCE_PROPERTY
 
 int VNM_TerminalCanvas::rows() const
 {
@@ -1060,46 +1072,53 @@ void VNM_TerminalCanvas::bind_screen_signals(QScreen* screen)
         });
 }
 
-void VNM_TerminalCanvas::refresh_render_state()
+void VNM_TerminalCanvas::refresh_font_metrics()
 {
-    const qreal previous_ratio = m_private->device_pixel_ratio;
-    const qreal previous_logical_dpi = m_private->logical_dpi;
-    const QFont previous_font  = m_private->render_font;
-    m_private->device_pixel_ratio = term::window_device_pixel_ratio(window());
-    m_private->logical_dpi = term::window_logical_dpi(window());
+    const qreal ratio            = term::window_device_pixel_ratio(window());
+    const qreal logical_dpi      = term::window_logical_dpi(window());
+    const QFont application_font = QGuiApplication::font();
+    const bool environment_changed =
+        m_private->device_pixel_ratio != ratio       ||
+        m_private->logical_dpi        != logical_dpi ||
+        m_private->application_font   != application_font;
+    if (!environment_changed && term::is_valid_cell_metrics(m_private->font_metrics)) {
+        return;
+    }
+
+    const QFont previous_font = m_private->render_font;
+    m_private->device_pixel_ratio = ratio;
+    m_private->logical_dpi        = logical_dpi;
+    m_private->application_font   = application_font;
     const qreal effective_font_size =
         vnm_terminal::effective_font_size_for_font(
             m_font_family,
             m_font_size,
-            m_private->device_pixel_ratio,
+            ratio,
             k_canvas_font_advance_policy,
-            m_private->logical_dpi);
+            logical_dpi);
     m_private->render_font = term::vnm_terminal_font(
-        m_font_family,
-        effective_font_size,
-        m_private->logical_dpi);
+        m_font_family, effective_font_size, logical_dpi);
     if (!m_font_style.isEmpty()) {
         m_private->render_font.setStyleName(m_font_style);
     }
     m_private->render_font.setWeight(
         static_cast<QFont::Weight>(m_font_weight));
     m_private->render_font.setItalic(m_font_italic);
-    if (previous_ratio != m_private->device_pixel_ratio ||
-        previous_logical_dpi != m_private->logical_dpi ||
-        previous_font != m_private->render_font)
-    {
+    if (environment_changed || previous_font != m_private->render_font) {
         ++m_private->font_epoch;
         if (m_private->font_epoch == 0U) {
             m_private->font_epoch = 1U;
         }
     }
-    m_private->metrics_provider.set_font(m_private->render_font);
-    m_private->metrics_provider.set_device_pixel_ratio(
-        m_private->device_pixel_ratio);
-    m_private->metrics_provider.set_logical_dpi(m_private->logical_dpi);
-    m_private->metrics_provider.set_font_advance_policy(
-        k_canvas_font_advance_policy);
-    m_private->cell_metrics = m_private->metrics_provider.cell_metrics();
+    m_private->font_metrics = term::Qt_grid_metrics_provider(
+        m_private->render_font, ratio, k_canvas_font_advance_policy, logical_dpi).cell_metrics();
+}
+
+void VNM_TerminalCanvas::refresh_render_state()
+{
+    refresh_font_metrics();
+    // Scale each publication from the local font, never from a previous frame's cell height.
+    m_private->cell_metrics = m_private->font_metrics;
 
     if (m_authoritative_cell_metrics_enabled && m_private->frame != nullptr &&
         term::is_valid_cell_metrics(m_private->cell_metrics))

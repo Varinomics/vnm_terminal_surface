@@ -21,6 +21,7 @@
 #include <deque>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <set>
 #include <utility>
@@ -114,19 +115,94 @@ void coalesce_backend_content_model_result(
         update.backing_deltas.end());
 }
 
-// Clearing primary history and rewriting it both leave no retained handle
-// held from before resolving, so retained search state starts over.
-bool model_result_resets_primary_history(
-    const Terminal_screen_model_result& result)
+// A hold can delay publication past further appends. Capture the rewrite
+// boundary at the model change, while the affected ordinals are known.
+void note_search_history_reset(
+    std::optional<std::uint64_t>&       rewrite_end,
+    const Terminal_screen_model_result& result,
+    const Terminal_screen_model&        model)
 {
-    return std::any_of(
-        result.backing_deltas.begin(),
-        result.backing_deltas.end(),
-        [](const terminal_backing_delta_t& delta) {
-            return
-                delta.kind == Terminal_backing_delta_kind::PRIMARY_HISTORY_CLEARED ||
-                delta.kind == Terminal_backing_delta_kind::PRIMARY_HISTORY_REWRITTEN;
-        });
+    for (const auto& delta : result.backing_deltas) {
+        if (delta.kind == Terminal_backing_delta_kind::PRIMARY_HISTORY_REWRITTEN) {
+            rewrite_end = model.retained_history_ordinal_range().end_ordinal;
+        }
+        else
+        if (delta.kind == Terminal_backing_delta_kind::PRIMARY_HISTORY_CLEARED) {
+            rewrite_end = 0U;
+        }
+    }
+}
+
+// The candidate comes from the live model. Rows that were active at the
+// last publication can be repainted without changing their text generation.
+// Compare their presentation by value, even if they now use history IDs.
+bool verify_held_search_presentation(
+    Terminal_render_snapshot&                        snapshot,
+    std::int64_t                                     retained_rows,
+    std::span<const Terminal_search_row_presentation> active_rows)
+{
+    // The model copies its entire style table, including hidden additions.
+    // Keep only the styles referenced by the proven viewport.
+    std::vector<Terminal_text_style> styles{make_default_terminal_text_style()};
+    std::map<Terminal_style_id, Terminal_style_id> style_ids;
+    Terminal_search_row_presentation actual;
+    auto cell = snapshot.cells.begin();
+    for (int row = 0; row < snapshot.grid_size.rows; ++row) {
+        const auto logical_row =
+            snapshot.visible_line_provenance[static_cast<std::size_t>(row)].logical_row;
+        const Terminal_search_row_presentation* expected = nullptr;
+        if (logical_row >= retained_rows) {
+            const auto active_row = static_cast<std::size_t>(logical_row - retained_rows);
+            const auto image      = render_snapshot_row_image(snapshot, row);
+            if (active_row >= active_rows.size() ||
+                active_rows[active_row].image_revision != (image ? image->revision : 0U))
+            {
+                return false;
+            }
+            expected = &active_rows[active_row];
+            actual.runs.clear();
+        }
+
+        while (cell != snapshot.cells.end() && cell->position.row == row) {
+            auto& current = *cell++;
+            if (current.style_id == k_default_terminal_style_id &&
+                current.hyperlink_id == k_no_terminal_hyperlink_id)
+            {
+                continue;
+            }
+            if (current.style_id >= snapshot.styles.size()) {
+                return false;
+            }
+            const auto& style = snapshot.styles[current.style_id];
+            if (expected != nullptr) {
+                if (current.hyperlink_id == k_no_terminal_hyperlink_id) {
+                    actual.append(current.position.column, style, {});
+                }
+                else {
+                    const auto index = static_cast<std::size_t>(current.hyperlink_id - 1U);
+                    if (index >= snapshot.hyperlinks.size() ||
+                        snapshot.hyperlinks[index].hyperlink_id != current.hyperlink_id)
+                    {
+                        return false;
+                    }
+                    actual.append(current.position.column, style, snapshot.hyperlinks[index].identity_key);
+                }
+            }
+            if (current.style_id != k_default_terminal_style_id) {
+                const auto [it, inserted] = style_ids.try_emplace(
+                    current.style_id, static_cast<Terminal_style_id>(styles.size()));
+                if (inserted) {
+                    styles.push_back(style);
+                }
+                current.style_id = it->second;
+            }
+        }
+        if (expected != nullptr && expected->runs != actual.runs) {
+            return false;
+        }
+    }
+    snapshot.styles = std::move(styles);
+    return cell == snapshot.cells.end();
 }
 
 bool backend_callback_drain_deadline_reached(
@@ -3418,9 +3494,7 @@ void Terminal_session::set_retained_history_capacity_bytes(
         m_screen_model->set_retained_history_capacity_bytes(capacity_bytes);
     // Search may not see this result if no content snapshot follows it, as
     // while the alternate screen is active.
-    m_search_retained_reset_pending =
-        m_search_retained_reset_pending ||
-        model_result_resets_primary_history(model_result);
+    note_search_history_reset(m_pending_search_rewrite_end, model_result, *m_screen_model);
     finish_model_setting_change(
         model_result,
         detached_viewport_anchor,
@@ -4019,6 +4093,12 @@ bool Terminal_session::has_selection() const
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
 
     return m_selection.has_selection();
+}
+
+bool Terminal_session::has_selection_visual_lease() const
+{
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    return m_selection.visual_lease().has_value();
 }
 
 Terminal_selection_result Terminal_session::selected_text() const
@@ -8473,8 +8553,9 @@ void Terminal_session::initialize_screen_model(terminal_grid_size_t grid_size)
     m_search.clear();
     m_queued_search_retained_range.reset();
     m_queued_search_source_identity.reset();
+    m_queued_search_active_presentations.clear();
     m_search_source_revision        = 0U;
-    m_search_retained_reset_pending = false;
+    m_pending_search_rewrite_end.reset();
     m_search_reveal_pending         = false;
     m_last_model_ingest_result.reset();
     m_render_snapshot_model_result.reset();
@@ -8553,9 +8634,7 @@ qsizetype Terminal_session::ingest_backend_output_segment(
     if (ingest_result.parser_work_pending) {
         m_backend_output_stopped = true;
     }
-    m_search_retained_reset_pending =
-        m_search_retained_reset_pending ||
-        model_result_resets_primary_history(ingest_result);
+    note_search_history_reset(m_pending_search_rewrite_end, ingest_result, *m_screen_model);
 
     {
         VNM_TERMINAL_PROFILE_SCOPE("Terminal_session::store_ingest_result");
@@ -9356,7 +9435,7 @@ void Terminal_session::advance_selection_content_basis_for_model_result(
         forced_drag_failure,
         cache_drag_success);
 
-    const std::optional<terminal_selection_visual_lease_t> prior_lease =
+    const std::optional<terminal_selection_visual_lease_t>& prior_lease =
         m_selection.visual_lease();
     if (!prior_lease.has_value() ||
         m_selection.internal_state() != Terminal_selection_internal_state::ATTACHED)
@@ -9376,6 +9455,12 @@ void Terminal_session::advance_selection_content_basis_for_model_result(
         resolution.status = *forced_failure;
         resolution.translated_lease.reset();
     }
+
+    // Installation or detachment replaces the borrowed lease. Only the trace
+    // needs its prior description once that happens.
+    const bool trace_resolution = selection_trace_requested(m_config.selection_trace_enabled);
+    const QString prior_lease_description =
+        trace_resolution ? selection_trace_visual_lease(prior_lease) : QString();
     m_last_selection_attachment_resolution_status = resolution.status;
     if (resolution.status == Terminal_selection_attachment_resolution_status::TRANSLATED &&
         resolution.translated_lease.has_value())
@@ -9384,7 +9469,7 @@ void Terminal_session::advance_selection_content_basis_for_model_result(
             resolution.translated_lease->selected_range;
         m_selection.install_translated_attachment(
             translated_range,
-            *resolution.translated_lease);
+            std::move(*resolution.translated_lease));
         m_selection_buffer_id = target_source.buffer_id;
     }
     else {
@@ -9392,7 +9477,7 @@ void Terminal_session::advance_selection_content_basis_for_model_result(
     }
     refresh_selection_drag_cached_success_range(target_source);
 
-    if (selection_trace_requested(m_config.selection_trace_enabled)) {
+    if (trace_resolution) {
         write_selection_trace(m_config.selection_trace_enabled,
             QStringLiteral(
                 "session attachment-resolution status=%1 model_status=%2 hold_poison=%3 "
@@ -9415,7 +9500,7 @@ void Terminal_session::advance_selection_content_basis_for_model_result(
                 .arg(selection_trace_recovery_attempts(
                     result.recovery_attempts,
                     result.dropped_recovery_attempts))
-                .arg(selection_trace_visual_lease(prior_lease))
+                .arg(prior_lease_description)
                 .arg(selection_trace_visual_lease(m_selection.visual_lease())));
     }
 }
@@ -10528,9 +10613,12 @@ void Terminal_session::update_search_source_from_published_model(
     }
     update.revision = m_search_source_revision;
 
+    update.retained_rewrite_end = m_pending_search_rewrite_end;
+    if (!update.retained_rewrite_end.has_value()) {
+        note_search_history_reset(update.retained_rewrite_end, model_result, *m_screen_model);
+    }
     const bool retained_spine_reset =
-        m_search_retained_reset_pending ||
-        model_result_resets_primary_history(model_result) ||
+        update.retained_rewrite_end.has_value() ||
         !m_queued_search_retained_range.has_value() ||
         retained_range.end_ordinal < m_queued_search_retained_range->end_ordinal ||
         retained_range.first_ordinal > m_queued_search_retained_range->end_ordinal;
@@ -10541,24 +10629,28 @@ void Terminal_session::update_search_source_from_published_model(
             retained_range.first_ordinal,
             m_queued_search_retained_range->end_ordinal);
 
+    // Reflow replaces the live grid. Sealed history keeps its original cells,
+    // so the worker can compare projections at the two published widths.
+    bool column_reflowed = false;
     for (const terminal_backing_delta_t& delta : model_result.backing_deltas) {
+        column_reflowed = column_reflowed ||
+            delta.kind == Terminal_backing_delta_kind::COLUMN_REFLOWED;
         update.rescan_all_rows = update.rescan_all_rows ||
-            delta.kind == Terminal_backing_delta_kind::COLUMN_REFLOWED ||
             delta.kind == Terminal_backing_delta_kind::MODE_TRANSITIONED;
     }
 
+    const bool grid_changed = !m_queued_search_source_identity.has_value() ||
+        !grid_sizes_match(m_queued_search_source_identity->grid_size, update.identity.grid_size);
     update.reset_active_rows =
         retained_spine_reset                                      ||
+        column_reflowed                                           ||
         update.rescan_all_rows                                    ||
         !model_result.dirty_rows_have_stable_mutation_identity    ||
-        !m_queued_search_source_identity.has_value()               ||
+        grid_changed                                              ||
         m_queued_search_source_identity->active_buffer !=
             update.identity.active_buffer                         ||
         m_queued_search_source_identity->active_buffer_epoch !=
-            update.identity.active_buffer_epoch                   ||
-        !grid_sizes_match(
-            m_queued_search_source_identity->grid_size,
-            update.identity.grid_size);
+            update.identity.active_buffer_epoch;
 
     update.retained_rows.reserve(static_cast<std::size_t>(
         retained_range.end_ordinal - first_new_ordinal));
@@ -10585,7 +10677,6 @@ void Terminal_session::update_search_source_from_published_model(
         }
         row.retained_line_id  = history_handle->row_sequence;
         row.content_generation = history_handle->content_generation;
-        row.retained_ordinal = ordinal;
         update.retained_rows.push_back(std::move(row));
     }
 
@@ -10593,6 +10684,11 @@ void Terminal_session::update_search_source_from_published_model(
         ? std::vector<int>{}
         : model_result.dirty_rows;
     if (update.reset_active_rows) {
+        if (grid_changed) {
+            m_queued_search_active_presentations.clear();
+        }
+        m_queued_search_active_presentations.resize(
+            static_cast<std::size_t>(safe_basis.grid_size.rows));
         active_rows_to_capture.reserve(
             static_cast<std::size_t>(safe_basis.grid_size.rows));
         for (int active_row = 0; active_row < safe_basis.grid_size.rows; ++active_row) {
@@ -10600,6 +10696,7 @@ void Terminal_session::update_search_source_from_published_model(
         }
     }
     update.active_rows.reserve(active_rows_to_capture.size());
+    std::optional<terminal_hyperlink_identity_by_id_t> hyperlink_keys;
     for (int active_row : active_rows_to_capture) {
         if (active_row < 0 || active_row >= safe_basis.grid_size.rows) {
             continue;
@@ -10612,12 +10709,18 @@ void Terminal_session::update_search_source_from_published_model(
                 safe_basis.viewport.active_buffer,
                 logical_row);
         Terminal_search_source_row row;
+        Terminal_search_row_capture capture{
+            m_queued_search_active_presentations[static_cast<std::size_t>(active_row)],
+            hyperlink_keys,
+        };
         if (!history_handle.has_value() ||
             !m_screen_model->search_source_row_text(
                 safe_basis.viewport.active_buffer,
                 logical_row,
-                row.text))
+                row.text,
+                &capture))
         {
+            m_queued_search_source_identity.reset();
             m_search.set_source_unavailable(m_search.query());
             return;
         }
@@ -10630,7 +10733,7 @@ void Terminal_session::update_search_source_from_published_model(
     m_queued_search_retained_range = retained_range;
     m_queued_search_source_identity = update.identity;
     m_search.update_source(std::move(update));
-    m_search_retained_reset_pending = false;
+    m_pending_search_rewrite_end.reset();
 }
 
 void Terminal_session::apply_search_matches_to_snapshot(
@@ -10855,6 +10958,18 @@ bool Terminal_session::publish_bounded_safe_search_viewport(
     {
         return false;
     }
+    // Text IDs can survive a ring rewrite. The window starts at its
+    // oldest row, which may have entered history during this hold.
+    if (m_pending_search_rewrite_end.has_value()) {
+        const auto live = m_screen_model->retained_history_ordinal_range();
+        const auto first_live_ordinal = live.first_ordinal +
+            static_cast<std::uint64_t>(first_live_logical_row);
+        if (first_safe_public_row < retained_rows ||
+            first_live_ordinal < *m_pending_search_rewrite_end)
+        {
+            return false;
+        }
+    }
     for (int row = 0; row < visible_rows; ++row) {
         const std::optional<terminal_history_handle_t> live_handle =
             m_screen_model->retained_history_handle_at_logical_row(
@@ -10900,6 +11015,9 @@ bool Terminal_session::publish_bounded_safe_search_viewport(
         }
         provenance.logical_row = first_safe_public_row + row;
     }
+    if (!verify_held_search_presentation(snapshot, retained_rows, m_queued_search_active_presentations)) {
+        return false;
+    }
 
     const Terminal_render_snapshot& safe_basis = *m_latest_content_render_snapshot;
     snapshot.basis   = Terminal_render_snapshot_basis::LIVE_CONTENT;
@@ -10926,6 +11044,7 @@ bool Terminal_session::publish_bounded_safe_search_viewport(
     snapshot.presentation_offset_from_tail = m_canvas_presentation_rows > 0
         ? canvas_viewport.offset_from_tail : -1;
     snapshot.color_state                = safe_basis.color_state;
+    snapshot.mouse_input                = safe_basis.mouse_input;
     snapshot.cursor                     = safe_basis.cursor;
     snapshot.cursor.position.row += first_public_row_for_viewport(safe_basis.viewport) -
         first_public_row_for_viewport(snapshot.viewport);

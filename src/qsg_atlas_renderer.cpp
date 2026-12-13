@@ -4,6 +4,7 @@
 #include "vnm_terminal/internal/qsg_atlas_font_bytes.h"
 #include "vnm_terminal/internal/qsg_atlas_warm_set.h"
 #include "vnm_terminal/internal/qt_grid_metrics_provider.h"
+#include "vnm_terminal/internal/render_snapshot.h"
 #include "vnm_terminal/internal/terminal_graphic_geometry.h"
 #include "vnm_terminal/internal/unicode_width.h"
 #include "vnm_terminal/internal/vnm_terminal_font.h"
@@ -310,6 +311,7 @@ struct Atlas_prepare_result
     bool                          raw_font_rasterized = false;
     std::uint64_t                 raster_thread       = 0U;
     int                           rasterized_glyphs   = 0;
+    std::vector<QRect>            dirty_coverage_by_page;
     QString                       base_face_id;
     std::set<QString>             glyph_face_ids;
     std::set<QString>             fallback_face_ids;
@@ -2609,22 +2611,18 @@ public:
         if (prepared_generation_complete &&
             rhi != nullptr && command_buffer != nullptr && target != nullptr)
         {
-            bool atlas_ready = false;
             bool glyph_ready = false;
             bool msdf_ready  = true;
             bool msdf_prepare_resource_attempted = false;
             bool msdf_prepare_resource_failed    = false;
 
             const auto prepare_gpu_resources =
-                [&](Atlas_prepare_result& result) {
+                [&]() {
                     msdf_prepare_resource_attempted = false;
                     msdf_prepare_resource_failed    = false;
-                    atlas_ready = rect_ready && upload_coverage_texture(
-                        rhi,
-                        command_buffer,
-                        result.rasterized_glyphs > 0,
-                        &coverage_texture_created,
-                        &coverage_upload_recorded);
+                    const bool atlas_ready = rect_ready && ensure_coverage_texture(rhi);
+                    // This diagnostic reports an available RGBA texture, including reuse.
+                    coverage_texture_created = atlas_ready && m_cache.stats().page_count > 0;
                     glyph_ready =
                         rect_ready &&
                         (!has_glyph_draw_passes() ||
@@ -2664,7 +2662,7 @@ public:
                 };
 
             bool retried_msdf_text_fallback = false;
-            bool gpu_resources_ready        = prepare_gpu_resources(prepare_result);
+            bool gpu_resources_ready        = prepare_gpu_resources();
             std::optional<Qsg_atlas_render_summary> msdf_failure_render;
             const auto retry_without_msdf_text_ownership = [&]() {
                 record_msdf_text_resource_failure(prepare_result);
@@ -2685,8 +2683,7 @@ public:
                 qsg_atlas_merge_msdf_text_failure_diagnostics(
                     *msdf_failure_render,
                     prepare_result.render);
-                gpu_resources_ready = prepared_generation_complete &&
-                    prepare_gpu_resources(prepare_result);
+                gpu_resources_ready = prepared_generation_complete && prepare_gpu_resources();
             };
 
             if (!gpu_resources_ready &&
@@ -2739,12 +2736,6 @@ public:
                     buffer_update_result == Qsg_atlas_buffer_update_result::READY;
             }
             m_resources_ready = rect_ready && gpu_resources_ready && buffers_ready;
-            prepare_result.render.coverage_texture_uploaded =
-                coverage_upload_recorded;
-            prepare_result.render.coverage_texture_skipped =
-                atlas_ready &&
-                !coverage_upload_recorded &&
-                m_cache.stats().page_count > 0;
         }
         else if (prepared_generation_complete) {
             m_resources_ready = false;
@@ -2754,6 +2745,13 @@ public:
             prepared_generation_complete && m_resources_ready;
         const Glyph_atlas_cache_stats prepared_cache_stats = m_cache.stats();
         if (prepared_generation_committed) {
+            // A retry can discard the candidate cache and reuse its slots. Keep
+            // the live texture untouched until the final buffer update succeeds.
+            coverage_upload_recorded = upload_coverage_texture(
+                rhi, command_buffer, prepare_result.dirty_coverage_by_page);
+            prepare_result.render.coverage_texture_uploaded = coverage_upload_recorded;
+            prepare_result.render.coverage_texture_skipped =
+                !coverage_upload_recorded && prepared_cache_stats.page_count > 0;
             record_msdf_text_atlas_upload(rhi, command_buffer, prepare_result.render);
             commit_image_pass(rhi, command_buffer, target, prepare_result.render);
             commit_pending_glyph_resources();
@@ -3474,11 +3472,8 @@ private:
         delete_resource(m_pending_stencil_glyph_pipeline);
         delete_resource(m_pending_glyph_pipeline);
         delete_resource(m_pending_glyph_shader_resources);
-        // The pending texture can be the destination of an upload recorded
-        // in the current frame. D3D11 replays that upload through the native
-        // texture pointer at the next command-buffer execution, which is
-        // endFrame() or an earlier beginExternal() or finish(), so retire it
-        // at endFrame().
+        // Preserve deferred retirement of staged textures. D3D11 command
+        // buffers reference native destinations until execution.
         if (QRhiTexture* texture = std::exchange(m_pending_coverage_texture, nullptr)) {
             texture->deleteLater();
         }
@@ -3502,22 +3497,25 @@ private:
             std::exchange(m_pending_stencil_glyph_pipeline, nullptr);
     }
 
-    bool ensure_coverage_texture(
-        QRhi* rhi,
-        bool  coverage_dirty,
-        bool* out_created = nullptr)
+    bool ensure_coverage_texture(QRhi* rhi)
     {
-        if (out_created != nullptr) {
-            *out_created = false;
+        const Glyph_atlas_cache_stats cache = m_cache.stats();
+        if (cache.page_count == 0) {
+            return true;
         }
 
-        const QSize page_size = m_cache.stats().page_size;
-        const int page_count = std::max(1, m_cache.stats().page_count);
-        if (!coverage_dirty &&
+        // The packer only appends within a cache generation. A different
+        // density, epoch or configuration can assign old slots to new glyphs.
+        const Glyph_atlas_cache_stats committed = m_committed_cache.stats();
+        if (!glyph_density_changed() &&
+            committed.epoch       == cache.epoch       &&
+            committed.page_size   == cache.page_size   &&
+            committed.page_count  == cache.page_count  &&
+            committed.page_budget == cache.page_budget &&
             m_coverage_texture != nullptr &&
             m_coverage_texture->format()    == QRhiTexture::RGBA8 &&
-            m_coverage_texture->pixelSize() == page_size          &&
-            m_coverage_texture->arraySize() == page_count)
+            m_coverage_texture->pixelSize() == cache.page_size    &&
+            m_coverage_texture->arraySize() == cache.page_count)
         {
             return true;
         }
@@ -3527,16 +3525,13 @@ private:
         }
 
         QRhiTexture* texture =
-            rhi->newTextureArray(QRhiTexture::RGBA8, page_count, page_size);
+            rhi->newTextureArray(QRhiTexture::RGBA8, cache.page_count, cache.page_size);
         if (texture == nullptr || !texture->create()) {
             delete_resource(texture);
             return false;
         }
 
         m_pending_coverage_texture = texture;
-        if (out_created != nullptr) {
-            *out_created = true;
-        }
         return true;
     }
 
@@ -4994,7 +4989,15 @@ private:
         const bool visual_bell_present =
             !render_frame.overlay_rects.empty();
 
-        summary.full_dirty_range_reupload       = result.frame_build.full_dirty_range;
+        // Canvas installations mark every row dirty, including unchanged text.
+        // Keep preparing each generation, but let the upload planners compare
+        // its complete instance data with the last submission on the same grid.
+        const bool compare_canvas_instances =
+            m_frame.canvas_frame_generation != 0U &&
+            m_frame.snapshot && m_committed_frame.snapshot &&
+            snapshots_share_row_identity_space(*m_frame.snapshot, *m_committed_frame.snapshot);
+        summary.full_dirty_range_reupload =
+            result.frame_build.full_dirty_range && !compare_canvas_instances;
         summary.public_projection_full_reupload =
             result.frame_build.public_projection_full_repaint;
         summary.scroll_full_reupload            = result.frame_build.scroll_full_repaint;
@@ -5066,7 +5069,8 @@ private:
             qsg_atlas_same_snapshot_publication(m_frame, m_committed_frame);
         commit.render_force_full_reupload =
             m_force_next_render_full_upload ||
-            (result.frame_build.full_repaint_fallback && !snapshot_already_committed);
+            (result.frame_build.full_repaint_fallback &&
+                !snapshot_already_committed && !compare_canvas_instances);
         commit.render_non_dirty_state_invalidation =
             selection_changed    ||
             preedit_changed      ||
@@ -5320,6 +5324,11 @@ private:
             after_insert);
         if (slot.is_valid()) {
             ++result.rasterized_glyphs;
+            if (after_insert.inserts != before_insert.inserts) {
+                result.dirty_coverage_by_page.resize(
+                    static_cast<std::size_t>(after_insert.page_count));
+                result.dirty_coverage_by_page[static_cast<std::size_t>(slot.page)] |= slot.rect;
+            }
         }
         else {
             record_first_glyph_miss(
@@ -6606,50 +6615,50 @@ private:
     }
 
     bool upload_coverage_texture(
-        QRhi*               rhi,
-        QRhiCommandBuffer*  command_buffer,
-        bool                coverage_dirty,
-        bool*               out_coverage_texture_created,
-        bool*               out_coverage_upload_recorded)
+        QRhi*                     rhi,
+        QRhiCommandBuffer*        command_buffer,
+        const std::vector<QRect>& dirty_by_page)
     {
         VNM_TERMINAL_PROFILE_SCOPE("Qsg_atlas_render_node::upload_coverage_texture");
 
-        if (m_cache.stats().page_count <= 0) {
-            if (out_coverage_upload_recorded != nullptr) {
-                *out_coverage_upload_recorded = false;
-            }
-            return true;
-        }
-
-        bool texture_created = false;
-        const bool texture_ready = ensure_coverage_texture(
-            rhi,
-            coverage_dirty,
-            &texture_created);
-        if (out_coverage_texture_created != nullptr) {
-            *out_coverage_texture_created =
-                texture_ready && coverage_texture_for_prepare() != nullptr &&
-                coverage_texture_for_prepare()->format() == QRhiTexture::RGBA8;
-        }
-        if (!texture_ready) {
+        const bool full_upload = m_pending_coverage_texture != nullptr;
+        if (!full_upload && dirty_by_page.empty()) {
             return false;
-        }
-        if (!coverage_dirty && !texture_created) {
-            if (out_coverage_upload_recorded != nullptr) {
-                *out_coverage_upload_recorded = false;
-            }
-            return true;
         }
 
         std::vector<QRhiTextureUploadEntry> entries;
         const Glyph_atlas_cache_stats cache_stats = m_cache.stats();
+        const QRect full_page(QPoint(), cache_stats.page_size);
         entries.reserve(static_cast<std::size_t>(cache_stats.page_count));
         for (int page = 0; page < cache_stats.page_count; ++page) {
-            const QByteArray& page_bytes = m_cache.page_bytes(page);
-            QRhiTextureSubresourceUploadDescription subresource(page_bytes);
-            subresource.setDataStride(
-                static_cast<quint32>(cache_stats.page_size.width() * 4));
-            subresource.setSourceSize(cache_stats.page_size);
+            const QRect rect = full_upload
+                ? full_page
+                : dirty_by_page[static_cast<std::size_t>(page)];
+            if (rect.isEmpty()) {
+                continue;
+            }
+
+            const QByteArray& bytes = m_cache.page_bytes(page);
+            QRhiTextureSubresourceUploadDescription subresource;
+            if (rect == full_page) {
+                subresource.setData(bytes);
+            }
+            else {
+                // One owned, tightly packed rectangle per touched page keeps
+                // batched insertions bounded even on deferred upload backends.
+                const int stride = rect.width() * 4;
+                QByteArray region(stride * rect.height(), Qt::Uninitialized);
+                for (int y = 0; y < rect.height(); ++y) {
+                    const int offset = (rect.y() + y) * full_page.width() + rect.x();
+                    std::memcpy(
+                        region.data() + y * stride,
+                        bytes.constData() + offset * 4,
+                        static_cast<std::size_t>(stride));
+                }
+                subresource.setData(region);
+            }
+            subresource.setSourceSize(rect.size());
+            subresource.setDestinationTopLeft(rect.topLeft());
             entries.emplace_back(page, 0, subresource);
         }
 
@@ -6658,10 +6667,6 @@ private:
         upload.setEntries(entries.begin(), entries.end());
         updates->uploadTexture(coverage_texture_for_prepare(), upload);
         command_buffer->resourceUpdate(updates);
-
-        if (out_coverage_upload_recorded != nullptr) {
-            *out_coverage_upload_recorded = true;
-        }
         return true;
     }
 
@@ -7922,21 +7927,23 @@ Qsg_atlas_buffer_upload_planner::plan(
             summary.instance_bytes);
     };
 
-    const auto instance_bytes_changed = [&](int instance) {
+    const auto instance_bytes_changed = [&](int instance, int count = 1) {
         const int byte_offset = instance * summary.instance_bytes;
-        return std::memcmp(
+        return count > 0 && std::memcmp(
             previous + byte_offset,
             current + byte_offset,
-            static_cast<std::size_t>(summary.instance_bytes)) != 0;
+            static_cast<std::size_t>(count) * summary.instance_bytes) != 0;
     };
 
     const auto finalize_partial_upload = [&]() {
+        // Every slot outside the submitted ranges matched the committed bytes.
+        // Copy the resulting image once. Patching the shared QByteArray would
+        // first detach and copy the entire previous image, even for one row.
+        if (!plan.ranges.empty() || previous_byte_count != byte_count) {
+            commit.bytes = byte_count > 0 ? QByteArray(current, byte_count) : QByteArray();
+        }
         for (const Qsg_atlas_buffer_update_range& range : plan.ranges) {
             summary.uploaded_bytes += range.byte_count;
-            std::memcpy(
-                commit.bytes.data() + range.byte_offset,
-                current + range.byte_offset,
-                static_cast<std::size_t>(range.byte_count));
         }
         summary.partial_uploads = static_cast<int>(plan.ranges.size());
         summary.partial_upload  = !plan.ranges.empty();
@@ -7966,24 +7973,11 @@ Qsg_atlas_buffer_upload_planner::plan(
                     range.first_instance + range.instance_count,
                     first_instance,
                     common_instance_count);
-                bool range_changed = false;
-                for (int instance = first_instance;
-                    instance < last_instance;
-                    ++instance)
-                {
-                    if (!instance_bytes_changed(instance)) {
-                        continue;
-                    }
-
-                    range_changed = true;
-                    break;
-                }
-
-                if (range_changed) {
+                const int instance_count = last_instance - first_instance;
+                if (instance_bytes_changed(first_instance, instance_count)) {
                     append_upload_range(
                         first_instance * summary.instance_bytes,
-                        (last_instance - first_instance) *
-                            summary.instance_bytes);
+                        instance_count * summary.instance_bytes);
                 }
             }
         }
@@ -8077,10 +8071,6 @@ Qsg_atlas_buffer_upload_planner::plan(
         return plan;
     }
 
-    if (!plan.ranges.empty() || previous_byte_count != byte_count) {
-        commit.bytes =
-            byte_count > 0 ? QByteArray(input.bytes, byte_count) : QByteArray();
-    }
     finalize_partial_upload();
     return plan;
 }

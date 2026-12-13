@@ -45,6 +45,36 @@ using terminal_snapshot_style_id_map_t =
     std::map<terminal_text_style_lookup_key_t, Terminal_style_id>;
 using terminal_hyperlink_identity_by_id_t = std::map<Terminal_hyperlink_id, QByteArray>;
 
+// Text identity deliberately ignores presentation. A held reveal also has
+// to prove the occupied cells' styles and links, even after row retirement
+// has assigned different local IDs. Plain rows need no runs.
+struct Terminal_search_row_presentation
+{
+    struct Run
+    {
+        int                 first_column = 0;
+        int                 end_column   = 0;
+        Terminal_text_style style;
+        QByteArray          hyperlink_key;
+
+        friend bool operator==(const Run&, const Run&) = default;
+    };
+
+    std::uint64_t    image_revision = 0U;
+    std::vector<Run> runs;
+
+    void append(
+        int                        column,
+        const Terminal_text_style& style,
+        const QByteArray&          hyperlink_key);
+};
+
+struct Terminal_search_row_capture
+{
+    Terminal_search_row_presentation&                    presentation;
+    std::optional<terminal_hyperlink_identity_by_id_t>& hyperlink_keys;
+};
+
 constexpr int         k_terminal_screen_model_max_rows    = 4096;
 constexpr int         k_terminal_screen_model_max_columns = 4096;
 constexpr std::size_t k_terminal_screen_model_max_cells   = 1024U * 1024U;
@@ -760,11 +790,13 @@ public:
         Terminal_search_row_text&      out_text) const;
     // Emits the row in its stored geometry. Retained rows preserve this compact
     // source so capability-owned consumers can project later geometry without
-    // revisiting the full model.
+    // revisiting the full model. Capture active-row presentation in the
+    // same pass when the session needs it for held reveals.
     bool search_source_row_text(
         Terminal_buffer_id             buffer_id,
         int                            logical_row,
-        Terminal_search_row_text&      out_text) const;
+        Terminal_search_row_text&      out_text,
+        Terminal_search_row_capture*   active_capture = nullptr) const;
     void discard_retained_lookup_cache_for_testing() const;
     bool retained_history_storage_allocated_for_testing() const;
     Terminal_retained_line_provenance retained_line_provenance_for_testing(
@@ -1026,6 +1058,9 @@ private:
         const screen_buffer_state_t& active_grid_state() const;
         bool retained_history_empty() const;
         int retained_history_size() const;
+        std::optional<Terminal_history_row_record> decode_retained_history_record(
+            std::size_t                              index,
+            Terminal_history_row_record_image_decode image_decode) const;
         std::optional<retained_row_record_t> materialize_retained_history_record(
             std::size_t                              index,
             Terminal_history_row_record_image_decode image_decode) const;
@@ -1757,7 +1792,8 @@ private:
         Terminal_buffer_id             buffer_id,
         int                            logical_row,
         bool                           current_geometry,
-        Terminal_search_row_text&      out_text) const;
+        Terminal_search_row_text&      out_text,
+        Terminal_search_row_capture*   active_capture) const;
 
     std::optional<std::vector<Cell>> logical_row_cells(
         Terminal_buffer_id             buffer_id,

@@ -2889,7 +2889,7 @@ struct VNM_TerminalSurface::Private
             return false;
         }
 
-        if (session->selection_visual_lease().has_value()) {
+        if (session->has_selection_visual_lease()) {
             return true;
         }
 

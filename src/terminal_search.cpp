@@ -1,18 +1,20 @@
 #include "vnm_terminal/internal/terminal_search.h"
 
 #include <QByteArray>
+#include <QHash>
 #include <QLatin1StringMatcher>
 #include <QLatin1StringView>
 #include <QStringView>
 #include <QThreadPool>
+#include <QVarLengthArray>
 #include <Qt>
 
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <iterator>
-#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -28,6 +30,9 @@ struct search_match_span_t
     int first_column = 0;
     int column_count = 0;
 };
+
+// Keep the common single occurrence in the match row itself.
+using Search_match_spans = QVarLengthArray<search_match_span_t, 1>;
 
 struct search_match_row_key_t
 {
@@ -50,9 +55,9 @@ struct search_match_row_key_t
 
 struct Search_match_row
 {
-    terminal_history_handle_t        history_handle;
-    std::vector<search_match_span_t> spans;
-    int                              first_match_ordinal_in_retained_line = 0;
+    terminal_history_handle_t history_handle;
+    Search_match_spans        spans;
+    int                       first_match_ordinal_in_retained_line = 0;
 
     auto line_identity() const
     {
@@ -68,8 +73,14 @@ struct Search_corpus_row
     std::uint64_t            content_generation = 0U;
     QByteArray               identity_latin1_text;
     std::unique_ptr<Terminal_search_row_text>
-                              complex_text;
+                              projection;
     std::int32_t             source_width = 0;
+
+    // A compact Latin-1 row may need only gap metadata for narrower grids.
+    const Terminal_search_row_text* utf16_text() const
+    {
+        return projection && !projection->units.empty() ? projection.get() : nullptr;
+    }
 };
 
 struct Search_query_text
@@ -90,6 +101,8 @@ struct Search_corpus
     std::vector<Search_corpus_row> alternate_active_rows;
     std::uint64_t                           first_retained_ordinal = 0U;
     std::uint64_t                           end_retained_ordinal = 0U;
+    // Eviction can leave the bound conservative until history empties.
+    int                                     retained_width_bound = 0;
     terminal_search_source_identity_t       identity;
     bool                                    initialized = false;
 };
@@ -107,7 +120,7 @@ Search_corpus_row make_search_corpus_row(Terminal_search_source_row& source)
             source.text.units.end(),
             [](char16_t code_unit) { return code_unit <= 0x00ffU; });
     if (!latin1_identity) {
-        row.complex_text =
+        row.projection =
             std::make_unique<Terminal_search_row_text>(std::move(source.text));
         return row;
     }
@@ -115,6 +128,10 @@ Search_corpus_row make_search_corpus_row(Terminal_search_source_row& source)
     row.identity_latin1_text = QStringView(
         source.text.units.data(),
         static_cast<qsizetype>(source.text.units.size())).toLatin1();
+    if (!source.text.padding_runs.empty()) {
+        row.projection = std::make_unique<Terminal_search_row_text>();
+        row.projection->padding_runs = std::move(source.text.padding_runs);
+    }
     return row;
 }
 
@@ -138,50 +155,47 @@ Search_query_text make_search_query_text(const QString& query, bool case_sensiti
     return text;
 }
 
-std::size_t searchable_unit_count(
-    const Terminal_search_row_text& row,
-    int                             column_count)
+qsizetype searchable_unit_count(const Search_corpus_row& row, int column_count)
 {
+    const auto* complex   = row.utf16_text();
+    const qsizetype units = complex
+        ? static_cast<qsizetype>(complex->units.size())
+        : row.identity_latin1_text.size();
     if (column_count >= row.source_width) {
-        return row.units.size();
+        return units;
     }
 
-    if (row.identity_spans) {
-        return std::min(
-            row.units.size(),
-            static_cast<std::size_t>(std::max(0, column_count)));
+    qsizetype count = std::min(units, static_cast<qsizetype>(std::max(0, column_count)));
+    if (!row.projection) {
+        return count;
     }
 
-    std::size_t count = 0U;
-    while (count < row.spans.size() &&
-           row.spans[count].end_column <= column_count)
-    {
-        ++count;
+    // All units of a cell carry its exclusive end. The first end beyond
+    // the grid excludes the entire clipped cell, including combining units.
+    if (!row.projection->identity_spans) {
+        const auto& spans = row.projection->spans;
+        const auto end    = std::ranges::upper_bound(
+            spans, column_count, std::less<>{}, &terminal_search_column_span_t::end_column);
+        count = end - spans.begin();
     }
-    return count;
+
+    // A gap contributes spaces only if the following cell survived clipping.
+    // A written space is an occupied cell and can itself keep a gap interior.
+    const auto& runs = row.projection->padding_runs;
+    const auto gap   = std::ranges::lower_bound(
+        runs, count, std::less<>{}, &terminal_search_padding_run_t::end_unit);
+    return gap != runs.end() && gap->first_unit < count ? gap->first_unit : count;
 }
 
-std::optional<std::vector<search_match_span_t>> search_row(
-    const Search_corpus_row&          row,
-    const Search_query_text&          query,
-    int                               column_count,
-    const std::atomic<std::uint64_t>& desired_work_generation,
-    std::uint64_t                     work_generation)
+Search_match_spans search_row(
+    const Search_corpus_row& row,
+    const Search_query_text& query,
+    qsizetype                unit_count)
 {
-    if (desired_work_generation.load(std::memory_order_acquire) != work_generation) {
-        return std::nullopt;
-    }
-
-    std::vector<search_match_span_t> matches;
-    if (row.complex_text == nullptr && query.case_sensitivity == Qt::CaseSensitive) {
-        const std::size_t unit_count = column_count >= row.source_width
-            ? static_cast<std::size_t>(row.identity_latin1_text.size())
-            : std::min(
-                static_cast<std::size_t>(row.identity_latin1_text.size()),
-                static_cast<std::size_t>(std::max(0, column_count)));
-        if (!query.latin1_exact || query.latin1.isEmpty() ||
-            static_cast<std::size_t>(query.latin1.size()) > unit_count)
-        {
+    Search_match_spans matches;
+    const auto* complex = row.utf16_text();
+    if (!complex && query.case_sensitivity == Qt::CaseSensitive) {
+        if (!query.latin1_exact || query.latin1.isEmpty() || query.latin1.size() > unit_count) {
             return matches;
         }
 
@@ -207,31 +221,23 @@ std::optional<std::vector<search_match_span_t>> search_row(
         return matches;
     }
 
-    const Terminal_search_row_text* complex = row.complex_text.get();
-    const qsizetype latin1_units = column_count >= row.source_width
-        ? row.identity_latin1_text.size()
-        : std::min(row.identity_latin1_text.size(), static_cast<qsizetype>(std::max(0, column_count)));
     // Keep Qt's UTF-16 character search for a one-code-unit query. Non-Latin-1
     // queries also need that path to retain case folds such as U+212A to k.
     const bool use_latin1_matcher = complex == nullptr && query.latin1_matcher.has_value();
     const QLatin1StringView latin1_view(
-        row.identity_latin1_text.constData(), latin1_units);
+        row.identity_latin1_text.constData(), complex ? 0 : unit_count);
     const QString latin1_text = complex == nullptr && !use_latin1_matcher
-        ? QString::fromLatin1(row.identity_latin1_text.constData(), latin1_units)
+        ? QString::fromLatin1(row.identity_latin1_text.constData(), unit_count)
         : QString();
     const QStringView text = complex != nullptr
-        ? QStringView(complex->units.data(),
-              static_cast<qsizetype>(searchable_unit_count(*complex, column_count)))
+        ? QStringView(complex->units.data(), unit_count)
         : QStringView(latin1_text);
-    const qsizetype text_size = use_latin1_matcher
-        ? latin1_view.size()
-        : text.size();
-    if (query.utf16.isEmpty() || query.utf16.size() > text_size) {
+    if (query.utf16.isEmpty() || query.utf16.size() > unit_count) {
         return matches;
     }
 
     qsizetype search_from = 0;
-    while (search_from <= text_size - query.utf16.size()) {
+    while (search_from <= unit_count - query.utf16.size()) {
         const qsizetype found = use_latin1_matcher
             ? query.latin1_matcher->indexIn(latin1_view, search_from)
             : text.indexOf(query.utf16, search_from, query.case_sensitivity);
@@ -252,6 +258,38 @@ std::optional<std::vector<search_match_span_t>> search_row(
     return matches;
 }
 
+// Scans visit new rows in key order. Only rows already in the result need
+// a lookup. A change in count invalidates the ordinals of later fragments.
+bool store_row_matches(
+    Search_match_rows&       matches,
+    search_match_row_key_t   key,
+    const Search_corpus_row& row,
+    Search_match_spans       spans,
+    bool                     may_replace)
+{
+    const auto position = may_replace ? matches.lower_bound(key) : matches.end();
+    const bool found    = position != matches.end() && position->first == key;
+    if (spans.empty()) {
+        if (found) {
+            matches.erase(position);
+        }
+        return found;
+    }
+
+    const auto handle = terminal_history_handle_from_retained_identity(
+        row.retained_line_id, row.content_generation);
+    if (!found) {
+        matches.emplace_hint(position, key, Search_match_row{handle, std::move(spans), 0});
+        return true;
+    }
+
+    auto& previous           = position->second;
+    const bool count_changed = previous.spans.size() != spans.size();
+    previous.history_handle  = handle;
+    previous.spans           = std::move(spans);
+    return count_changed;
+}
+
 }
 
 struct Terminal_search_controller::Shared_state
@@ -263,7 +301,7 @@ struct Terminal_search_controller::Shared_state
         terminal_search_source_identity_t source_identity;
         std::uint64_t                     query_generation = 0U;
         std::uint64_t                     source_revision = 0U;
-        std::uint64_t                     work_generation = 0U;
+        std::uint64_t                     scan_generation = 0U;
         std::int64_t                      preferred_public_row = 0;
         bool                              source_available = false;
         bool                              case_sensitive = true;
@@ -271,10 +309,25 @@ struct Terminal_search_controller::Shared_state
 
     struct Corpus_changes
     {
-        std::set<std::uint64_t> changed_retained_ordinals;
-        std::set<int>           changed_active_rows;
-        bool                    reset_active_rows = false;
-        bool                    rescan_all = false;
+        std::set<int>                changed_active_rows;
+        std::optional<std::uint64_t> retained_rewrite_end;
+        bool                         reset_active_rows = false;
+        bool                         rescan_all = false;
+    };
+
+    struct refresh_anchor_t
+    {
+        terminal_search_match_identity_t identity;
+        std::int64_t                     public_row = 0;
+        bool                             retained = false;
+        std::uint64_t                    retained_rewrite_end = 0U;
+    };
+
+    enum class Publication
+    {
+        PENDING,
+        READY,
+        ACCEPTED,
     };
 
     struct Result
@@ -286,14 +339,14 @@ struct Terminal_search_controller::Shared_state
         int                                   current_row_match_ordinal = 0;
         int                                   match_count = 0;
         int                                   retained_match_count = 0;
-        std::map<std::pair<std::uint64_t, std::uint64_t>, int>
+        QHash<std::pair<std::uint64_t, std::uint64_t>, int>
                                               retained_match_ordinals;
         int                                   current_match_number = 0;
         std::uint64_t                         first_retained_ordinal = 0U;
         std::uint64_t                         end_retained_ordinal = 0U;
         std::uint64_t                         query_generation = 0U;
         std::uint64_t                         source_revision = 0U;
-        bool                                  completion_ready = false;
+        Publication                           publication = Publication::PENDING;
     };
 
     explicit Shared_state(std::function<void()> notifier)
@@ -317,7 +370,8 @@ struct Terminal_search_controller::Shared_state
         std::lock_guard<std::mutex> result_lock(result_mutex);
         const auto& previous = corpus.identity;
         const auto& next = update.identity;
-        if (!corpus.initialized || result.source_identity != previous ||
+        if (!corpus.initialized || result.publication != Publication::ACCEPTED ||
+            result.source_identity != previous ||
             result.query != desired.query ||
             result.query_generation != desired.query_generation ||
             previous.active_buffer != next.active_buffer ||
@@ -350,30 +404,20 @@ struct Terminal_search_controller::Shared_state
 
         // Idle ownership makes this a bounded publication transaction: neither
         // stale row handles nor a worker's temporarily detached result escape.
-        const auto refresh_anchor = current_match_for_result(result);
-        desired.work_generation =
-            desired_work_generation.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+        const auto refresh_anchor = refresh_anchor_for_result(result);
+        desired.scan_generation =
+            scan_generation.fetch_add(1U, std::memory_order_acq_rel) + 1U;
         const Search_query_text query = make_search_query_text(desired.query, desired.case_sensitive);
         for (auto& source_row : update.active_rows) {
             const auto index = static_cast<std::size_t>(source_row.active_grid_row);
             active_rows[index] = make_search_corpus_row(source_row);
             const auto& row = active_rows[index];
-            auto spans = search_row(
-                row, query, next.grid_size.columns,
-                desired_work_generation, desired.work_generation);
-            Q_ASSERT(spans.has_value());
-            const search_match_row_key_t key{true, index};
-            if (spans->empty()) {
-                result.matches.erase(key);
-            }
-            else {
-                result.matches.insert_or_assign(key, Search_match_row{
-                    terminal_history_handle_from_retained_identity(
-                        row.retained_line_id, row.content_generation),
-                    std::move(*spans),
-                    0,
-                });
-            }
+            store_row_matches(
+                result.matches,
+                {true, index},
+                row,
+                search_row(row, query, searchable_unit_count(row, next.grid_size.columns)),
+                true);
         }
         corpus.identity = next;
         finish_result(result, desired, refresh_anchor, result.end_retained_ordinal);
@@ -391,8 +435,23 @@ struct Terminal_search_controller::Shared_state
             if (closed) {
                 return;
             }
-            desired.work_generation =
-                desired_work_generation.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+            // Appends, prefix evictions and dirty rows can catch up from a
+            // completed scan. Cancelling for each one starves a new query
+            // whenever output arrives faster than a full history pass.
+            const auto& previous = desired_work.source_identity;
+            const auto& next     = desired.source_identity;
+            const bool can_catch_up =
+                update && !update->reset_retained_rows && !update->rescan_all_rows &&
+                desired_work.source_available && desired.source_available         &&
+                desired_work.query_generation == desired.query_generation         &&
+                previous.active_buffer        == next.active_buffer               &&
+                previous.active_buffer_epoch  == next.active_buffer_epoch         &&
+                previous.content_basis.grid_reflow_generation ==
+                    next.content_basis.grid_reflow_generation                      &&
+                grid_sizes_match(previous.grid_size, next.grid_size);
+            desired.scan_generation = can_catch_up
+                ? desired_work.scan_generation
+                : scan_generation.fetch_add(1U, std::memory_order_acq_rel) + 1U;
             desired_work = std::move(desired);
             if (update.has_value()) {
                 pending_source_updates.push_back(std::move(*update));
@@ -415,7 +474,7 @@ struct Terminal_search_controller::Shared_state
             closed = true;
             pending_source_updates.clear();
             completion_notifier = {};
-            desired_work_generation.fetch_add(1U, std::memory_order_acq_rel);
+            scan_generation.fetch_add(1U, std::memory_order_acq_rel);
         }
         idle.notify_all();
     }
@@ -494,14 +553,15 @@ struct Terminal_search_controller::Shared_state
         const terminal_search_source_identity_t& source_identity)
     {
         std::lock_guard<std::mutex> lock(result_mutex);
-        if (!result.completion_ready) {
+        if (result.publication      != Publication::READY ||
+            result.query_generation != query_generation   ||
+            result.source_revision  != source_revision    ||
+            result.source_identity  != source_identity)
+        {
             return false;
         }
-        result.completion_ready = false;
-        return
-            result.query_generation == query_generation &&
-            result.source_revision  == source_revision  &&
-            result.source_identity  == source_identity;
+        result.publication = Publication::ACCEPTED;
+        return true;
     }
 
     bool select_match(bool forward)
@@ -609,8 +669,7 @@ struct Terminal_search_controller::Shared_state
                  ordinal < static_cast<int>(match_row->second.spans.size());
                  ++ordinal)
             {
-                const search_match_span_t match =
-                    match_row->second.spans[static_cast<std::size_t>(ordinal)];
+                const search_match_span_t match = match_row->second.spans[ordinal];
                 spans.push_back({
                     viewport_row,
                     match.first_column,
@@ -627,7 +686,7 @@ struct Terminal_search_controller::Shared_state
     std::condition_variable                  idle;
     std::vector<Terminal_search_source_update> pending_source_updates;
     Desired_work                             desired_work;
-    std::atomic<std::uint64_t>               desired_work_generation{0U};
+    std::atomic<std::uint64_t>               scan_generation{0U};
     std::function<void()>                    completion_notifier;
     bool                                     work_scheduled = false;
     bool                                     closed = false;
@@ -637,6 +696,9 @@ struct Terminal_search_controller::Shared_state
     QString                                  worker_query;
     std::uint64_t                            worker_query_generation = 0U;
     bool                                     worker_matches_valid = false;
+    // A worker can finish and restart before the owner processes its
+    // completion. Only an accepted result can replace this anchor.
+    std::optional<refresh_anchor_t>           worker_anchor;
 
     mutable std::mutex                       result_mutex;
     Result                                   result;
@@ -654,7 +716,6 @@ private:
 
     void drain()
     {
-        std::optional<terminal_search_match_t> refresh_anchor;
         for (;;) {
             Desired_work desired;
             std::vector<Terminal_search_source_update> updates;
@@ -678,29 +739,21 @@ private:
                 const Corpus_changes changes = apply_updates(
                     std::move(updates), same_query && worker_matches_valid);
                 if (desired.query.isEmpty() || !desired.source_available) {
-                    refresh_anchor.reset();
+                    worker_anchor.reset();
                     worker_query = desired.query;
                     worker_query_generation = desired.query_generation;
                     worker_matches_valid = false;
                 }
                 else {
-                    const bool refresh_anchor_matches_source =
-                        !refresh_anchor.has_value() ||
-                        (refresh_anchor->identity.buffer_id ==
-                                desired.source_identity.active_buffer &&
-                            refresh_anchor->identity.active_buffer_epoch ==
-                                desired.source_identity.active_buffer_epoch);
-                    if (!same_query || !refresh_anchor_matches_source) {
-                        refresh_anchor.reset();
+                    const auto& source = desired.source_identity;
+                    const bool same_buffer = !worker_anchor ||
+                        (worker_anchor->identity.buffer_id           == source.active_buffer &&
+                         worker_anchor->identity.active_buffer_epoch == source.active_buffer_epoch);
+                    if (!same_query || !same_buffer) {
+                        worker_anchor.reset();
                     }
-                    const bool committed = changes.rescan_all
-                        ? run_full_scan(desired, refresh_anchor)
-                        : run_incremental_scan(desired, changes, refresh_anchor);
-                    if (!committed) {
+                    if (!run_scan(desired, changes, worker_anchor)) {
                         worker_matches_valid = false;
-                    }
-                    else {
-                        refresh_anchor.reset();
                     }
                 }
             }
@@ -717,12 +770,14 @@ private:
                     idle.notify_all();
                     return;
                 }
-                if (desired.work_generation ==
-                        desired_work_generation.load(std::memory_order_acquire) &&
+                if (desired.scan_generation == desired_work.scan_generation &&
+                    desired.source_revision == desired_work.source_revision &&
                     pending_source_updates.empty())
                 {
                     work_scheduled = false;
                     if (!desired.query.isEmpty() && desired.source_available) {
+                        std::lock_guard<std::mutex> result_lock(result_mutex);
+                        result.publication = Publication::READY;
                         notify = completion_notifier;
                     }
                     done = true;
@@ -742,11 +797,24 @@ private:
     {
         Corpus_changes changes;
         // The published corpus must stay current even with search closed. Only
-        // a continuing query needs the row sets for an incremental scan.
+        // a continuing query needs the changed rows for an incremental scan.
         changes.rescan_all = !reuse_matches;
         for (Terminal_search_source_update& update : updates) {
-            changes.rescan_all = changes.rescan_all || update.rescan_all_rows;
+            const auto& previous = corpus.identity;
+            const auto& next     = update.identity;
+            const bool reflowed  =
+                previous.grid_size.columns != next.grid_size.columns ||
+                previous.content_basis.grid_reflow_generation != next.content_basis.grid_reflow_generation;
+            changes.rescan_all =
+                changes.rescan_all                                        ||
+                update.rescan_all_rows                                    ||
+                previous.active_buffer != next.active_buffer              ||
+                previous.active_buffer_epoch != next.active_buffer_epoch  ||
+                (reflowed && !update.reset_active_rows);
             if (!corpus.initialized || update.reset_retained_rows) {
+                if (update.retained_rewrite_end.has_value()) {
+                    changes.retained_rewrite_end = update.retained_rewrite_end;
+                }
                 corpus.primary_retained_rows.clear();
                 corpus.first_retained_ordinal = update.first_retained_ordinal;
                 corpus.end_retained_ordinal = update.first_retained_ordinal;
@@ -760,11 +828,17 @@ private:
                 ++corpus.first_retained_ordinal;
             }
             corpus.first_retained_ordinal = update.first_retained_ordinal;
+            if (corpus.primary_retained_rows.empty()) {
+                corpus.retained_width_bound = 0;
+            }
 
             for (Terminal_search_source_row& row : update.retained_rows) {
-                if (!changes.rescan_all) {
-                    changes.changed_retained_ordinals.insert(row.retained_ordinal);
-                }
+                // A short row sealed on a wide grid stays complete down to
+                // its last occupied cell, including that cell's full width.
+                const int used_columns = row.text.spans.empty()
+                    ? static_cast<int>(row.text.units.size())
+                    : row.text.spans.back().end_column;
+                corpus.retained_width_bound = std::max(corpus.retained_width_bound, used_columns);
                 corpus.primary_retained_rows.push_back(
                     make_search_corpus_row(row));
             }
@@ -780,16 +854,6 @@ private:
                     std::max(0, update.identity.grid_size.rows)));
                 changes.reset_active_rows = true;
                 changes.changed_active_rows.clear();
-
-                // Replacing the active grid does not change the surviving
-                // retained rows. Their matches remain valid at the same width
-                // and source epoch; alternate search has no history to reuse.
-                changes.rescan_all = changes.rescan_all ||
-                    update.identity.active_buffer != Terminal_buffer_id::PRIMARY ||
-                    corpus.identity.active_buffer_epoch != update.identity.active_buffer_epoch ||
-                    corpus.identity.grid_size.columns != update.identity.grid_size.columns ||
-                    corpus.identity.content_basis.grid_reflow_generation !=
-                        update.identity.content_basis.grid_reflow_generation;
             }
             for (Terminal_search_source_row& row : update.active_rows) {
                 if (row.active_grid_row < 0 ||
@@ -804,15 +868,10 @@ private:
                     changes.rescan_all = true;
                     continue;
                 }
-                if (!changes.rescan_all) {
+                if (!changes.rescan_all && !changes.reset_active_rows) {
                     changes.changed_active_rows.insert(row.active_grid_row);
                 }
                 active_rows[active_index] = make_search_corpus_row(row);
-            }
-            if (corpus.initialized &&
-                corpus.identity.active_buffer != update.identity.active_buffer)
-            {
-                changes.rescan_all = true;
             }
             corpus.identity = update.identity;
             corpus.initialized = true;
@@ -820,253 +879,145 @@ private:
         return changes;
     }
 
-    bool run_full_scan(
-        const Desired_work&                       desired,
-        std::optional<terminal_search_match_t>& refresh_anchor)
+    bool run_scan(
+        const Desired_work&              desired,
+        const Corpus_changes&            changes,
+        std::optional<refresh_anchor_t>& refresh_anchor)
     {
-        if (!refresh_anchor.has_value()) {
-            std::lock_guard<std::mutex> lock(result_mutex);
-            if (result.query == desired.query                                   &&
-                result.query_generation == desired.query_generation             &&
-                result.source_identity.active_buffer ==
-                    desired.source_identity.active_buffer                       &&
-                result.source_identity.active_buffer_epoch ==
-                    desired.source_identity.active_buffer_epoch)
-            {
-                refresh_anchor = current_match_for_result(result);
-            }
-        }
-
-        Search_match_rows matches;
-        const Search_query_text query = make_search_query_text(desired.query, desired.case_sensitive);
-        const int columns = desired.source_identity.grid_size.columns;
-        const auto add_row = [&](
-            const Search_corpus_row& row,
-            search_match_row_key_t   key) -> bool {
-            auto row_matches = search_row(
-                row,
-                query,
-                columns,
-                desired_work_generation,
-                desired.work_generation);
-            if (!row_matches.has_value()) {
-                return false;
-            }
-            if (!row_matches->empty()) {
-                matches.emplace(
-                    key,
-                    Search_match_row{
-                        terminal_history_handle_from_retained_identity(
-                            row.retained_line_id,
-                            row.content_generation),
-                        std::move(*row_matches),
-                        0,
-                    });
-            }
-            return true;
+        const auto cancelled = [&] {
+            return scan_generation.load(std::memory_order_acquire) != desired.scan_generation;
         };
 
-        if (desired.source_identity.active_buffer == Terminal_buffer_id::PRIMARY) {
-            std::uint64_t retained_ordinal = corpus.first_retained_ordinal;
-            for (const Search_corpus_row& row : corpus.primary_retained_rows) {
-                if (!add_row(row, {false, retained_ordinal})) {
-                    return false;
-                }
-                ++retained_ordinal;
-            }
-            for (std::size_t active_row = 0U;
-                 active_row < corpus.primary_active_rows.size();
-                 ++active_row)
-            {
-                const Search_corpus_row& row = corpus.primary_active_rows[active_row];
-                if (!add_row(
-                        row,
-                        {true, static_cast<std::uint64_t>(active_row)}))
-                {
-                    return false;
-                }
-            }
-        }
-        else {
-            for (std::size_t active_row = 0U;
-                 active_row < corpus.alternate_active_rows.size();
-                 ++active_row)
-            {
-                const Search_corpus_row& row = corpus.alternate_active_rows[active_row];
-                if (!add_row(
-                        row,
-                        {true, static_cast<std::uint64_t>(active_row)}))
-                {
-                    return false;
-                }
-            }
-        }
-        if (desired_work_generation.load(std::memory_order_acquire) !=
-            desired.work_generation)
-        {
-            return false;
-        }
-
+        // SEARCHING hides the previous result. Take it off the publication
+        // lock before replacing rows or releasing a dense query's storage.
         Result completed;
-        completed.matches = std::move(matches);
-        finish_result(completed, desired, refresh_anchor);
-        if (desired_work_generation.load(std::memory_order_acquire) !=
-            desired.work_generation)
-        {
-            return false;
-        }
         {
             std::lock_guard<std::mutex> lock(result_mutex);
-            if (desired_work_generation.load(std::memory_order_acquire) !=
-                desired.work_generation)
-            {
+            const auto& previous = result.source_identity;
+            const auto& next     = desired.source_identity;
+            if (result.publication == Publication::ACCEPTED) {
+                refresh_anchor.reset();
+                if (result.query                 == desired.query            &&
+                    result.query_generation      == desired.query_generation &&
+                    previous.active_buffer       == next.active_buffer       &&
+                    previous.active_buffer_epoch == next.active_buffer_epoch)
+                {
+                    refresh_anchor = refresh_anchor_for_result(result);
+                }
+            }
+            result.publication = Publication::PENDING;
+            // A formerly active match can have retired on either side of a
+            // rewrite. Keep the boundary and fallback row across cancellation.
+            if (refresh_anchor && changes.retained_rewrite_end.has_value()) {
+                refresh_anchor->retained_rewrite_end = *changes.retained_rewrite_end;
+                if (refresh_anchor->retained) {
+                    refresh_anchor->identity.history_handle = {};
+                }
+            }
+            if (cancelled()) {
                 return false;
             }
             std::swap(result, completed);
         }
-        worker_query = desired.query;
-        worker_query_generation = desired.query_generation;
-        worker_matches_valid = true;
-        return true;
-    }
-
-    bool run_incremental_scan(
-        const Desired_work&                       desired,
-        const Corpus_changes&                     changes,
-        std::optional<terminal_search_match_t>& refresh_anchor)
-    {
-        Search_match_rows replacements;
-        const Search_query_text query = make_search_query_text(desired.query, desired.case_sensitive);
-        const int columns = desired.source_identity.grid_size.columns;
-        for (std::uint64_t retained_ordinal : changes.changed_retained_ordinals) {
-            if (retained_ordinal < corpus.first_retained_ordinal ||
-                retained_ordinal >= corpus.end_retained_ordinal)
-            {
-                continue;
-            }
-            const std::size_t retained_index = static_cast<std::size_t>(
-                retained_ordinal - corpus.first_retained_ordinal);
-            if (retained_index >= corpus.primary_retained_rows.size()) {
-                return false;
-            }
-            const Search_corpus_row& row =
-                corpus.primary_retained_rows[retained_index];
-            auto row_matches = search_row(
-                row,
-                query,
-                columns,
-                desired_work_generation,
-                desired.work_generation);
-            if (!row_matches.has_value()) {
-                return false;
-            }
-            if (!row_matches->empty()) {
-                replacements.emplace(
-                    search_match_row_key_t{false, retained_ordinal},
-                    Search_match_row{
-                        terminal_history_handle_from_retained_identity(
-                            row.retained_line_id,
-                            row.content_generation),
-                        std::move(*row_matches),
-                        0,
-                    });
-            }
+        if (changes.rescan_all) {
+            completed = {};
         }
-
-        const std::vector<Search_corpus_row>& active_rows =
-            desired.source_identity.active_buffer == Terminal_buffer_id::PRIMARY
-                ? corpus.primary_active_rows
-                : corpus.alternate_active_rows;
-        for (int active_row : changes.changed_active_rows) {
-            if (active_row < 0 ||
-                static_cast<std::size_t>(active_row) >= active_rows.size())
-            {
-                return false;
-            }
-            const Search_corpus_row& row =
-                active_rows[static_cast<std::size_t>(active_row)];
-            auto row_matches = search_row(
-                row,
-                query,
-                columns,
-                desired_work_generation,
-                desired.work_generation);
-            if (!row_matches.has_value()) {
-                return false;
-            }
-            if (!row_matches->empty()) {
-                replacements.emplace(
-                    search_match_row_key_t{
-                        true,
-                        static_cast<std::uint64_t>(active_row),
-                    },
-                    Search_match_row{
-                        terminal_history_handle_from_retained_identity(
-                            row.retained_line_id,
-                            row.content_generation),
-                        std::move(*row_matches),
-                        0,
-                    });
-            }
-        }
-        if (desired_work_generation.load(std::memory_order_acquire) !=
-            desired.work_generation)
-        {
-            return false;
-        }
-
-        Result completed;
-        {
-            std::lock_guard<std::mutex> lock(result_mutex);
-            if (desired_work_generation.load(std::memory_order_acquire) !=
-                desired.work_generation)
-            {
-                return false;
-            }
-            std::swap(result, completed);
-        }
-        if (!refresh_anchor.has_value()                                  &&
-            completed.query == desired.query                             &&
-            completed.query_generation == desired.query_generation       &&
-            completed.source_identity.active_buffer ==
-                desired.source_identity.active_buffer                    &&
-            completed.source_identity.active_buffer_epoch ==
-                desired.source_identity.active_buffer_epoch)
-        {
-            refresh_anchor = current_match_for_result(completed);
-        }
-        const std::uint64_t prefix_end = evict_retained_matches(completed);
+        else
         if (changes.reset_active_rows) {
             completed.matches.erase(completed.matches.lower_bound({true, 0U}), completed.matches.end());
         }
-        else {
-            for (int active_row : changes.changed_active_rows) {
-                completed.matches.erase({true, static_cast<std::uint64_t>(active_row)});
+
+        const auto query           = make_search_query_text(desired.query, desired.case_sensitive);
+        const int columns          = desired.source_identity.grid_size.columns;
+        const int previous_columns = completed.source_identity.grid_size.columns;
+        auto prefix_end            = evict_retained_matches(completed);
+        const auto scan_row = [
+                &
+            ](
+                const Search_corpus_row& row,
+                search_match_row_key_t   key,
+                bool                     may_replace)
+            {
+                if (cancelled()) {
+                    return false;
+                }
+
+                const qsizetype units = searchable_unit_count(row, columns);
+                // A surviving ordinal still owns the same sealed row, including
+                // its handle and complete column map. Width can only change
+                // how many units of that immutable prefix are searchable.
+                if (may_replace && !key.active_grid &&
+                    units == searchable_unit_count(row, previous_columns))
+                {
+                    return true;
+                }
+
+                const bool count_changed = store_row_matches(
+                    completed.matches, key, row, search_row(row, query, units), may_replace);
+                if (may_replace && !key.active_grid && count_changed) {
+                    prefix_end = 0U;
+                }
+                return true;
+            };
+
+        const bool primary = desired.source_identity.active_buffer == Terminal_buffer_id::PRIMARY;
+        if (primary) {
+            // Compare the committed and final widths, even when several
+            // resizes, appends or evictions were coalesced by the worker.
+            const bool may_clip =
+                previous_columns != columns &&
+                std::min(previous_columns, columns) < corpus.retained_width_bound;
+            const auto first = may_clip
+                ? corpus.first_retained_ordinal
+                : std::max(corpus.first_retained_ordinal, completed.end_retained_ordinal);
+            for (auto ordinal = first; ordinal < corpus.end_retained_ordinal; ++ordinal) {
+                const auto index = static_cast<std::size_t>(ordinal - corpus.first_retained_ordinal);
+                if (!scan_row(
+                        corpus.primary_retained_rows[index],
+                        {false, ordinal},
+                        ordinal < completed.end_retained_ordinal))
+                {
+                    return false;
+                }
             }
         }
-        completed.matches.merge(replacements);
-        finish_result(completed, desired, refresh_anchor, prefix_end);
-        if (desired_work_generation.load(std::memory_order_acquire) !=
-            desired.work_generation)
-        {
+
+        const auto& active_rows = primary ? corpus.primary_active_rows : corpus.alternate_active_rows;
+        if (changes.rescan_all || changes.reset_active_rows) {
+            for (std::size_t index = 0U; index < active_rows.size(); ++index) {
+                if (!scan_row(active_rows[index], {true, index}, false)) {
+                    return false;
+                }
+            }
+        }
+        else {
+            for (int active_row : changes.changed_active_rows) {
+                const auto index = static_cast<std::size_t>(active_row);
+                if (!scan_row(active_rows[index], {true, index}, true)) {
+                    return false;
+                }
+            }
+        }
+        if (cancelled()) {
             return false;
         }
+
+        finish_result(completed, desired, refresh_anchor, prefix_end);
         {
             std::lock_guard<std::mutex> lock(result_mutex);
-            if (desired_work_generation.load(std::memory_order_acquire) !=
-                desired.work_generation)
-            {
+            if (cancelled()) {
                 return false;
             }
             std::swap(result, completed);
         }
-        worker_matches_valid = true;
+        worker_query            = desired.query;
+        worker_query_generation = desired.query_generation;
+        worker_matches_valid    = true;
         return true;
     }
 
-    // Between structural scans history can only evict a prefix and append a
-    // suffix. Surviving matches keep their per-line ordinals unless eviction
-    // takes a matching fragment of a line with other matching fragments.
+    // Eviction preserves per-line ordinals unless it takes a matching
+    // fragment of a line with other matching fragments.
     std::uint64_t evict_retained_matches(Result& completed) const
     {
         std::uint64_t prefix_end = completed.end_retained_ordinal;
@@ -1076,8 +1027,8 @@ private:
         {
             const int count = static_cast<int>(row->second.spans.size());
             const auto line = completed.retained_match_ordinals.find(row->second.line_identity());
-            line->second -= count;
-            if (line->second == 0) {
+            line.value() -= count;
+            if (line.value() == 0) {
                 completed.retained_match_ordinals.erase(line);
             }
             else {
@@ -1091,10 +1042,10 @@ private:
     }
 
     void finish_result(
-        Result&                                      completed,
-        const Desired_work&                          desired,
-        const std::optional<terminal_search_match_t>& refresh_anchor,
-        std::uint64_t                                prefix_end = 0U)
+        Result&                                completed,
+        const Desired_work&                    desired,
+        const std::optional<refresh_anchor_t>& refresh_anchor,
+        std::uint64_t                          prefix_end = 0U)
     {
         completed.source_identity = desired.source_identity;
         completed.query = desired.query;
@@ -1105,6 +1056,11 @@ private:
         if (prefix_end == 0U) {
             completed.retained_match_count = 0;
             completed.retained_match_ordinals.clear();
+            const auto matching_lines = std::min(
+                completed.matches.size(), corpus.primary_retained_rows.size());
+            if (matching_lines > 0U) {
+                completed.retained_match_ordinals.reserve(static_cast<qsizetype>(matching_lines));
+            }
         }
         const int prefix_count = completed.retained_match_count;
         completed.match_count = prefix_count;
@@ -1117,10 +1073,7 @@ private:
             if (key.active_grid) {
                 auto [position, inserted] = next_match_ordinals.try_emplace(line, 0);
                 if (inserted) {
-                    const auto retained = completed.retained_match_ordinals.find(line);
-                    if (retained != completed.retained_match_ordinals.end()) {
-                        position->second = retained->second;
-                    }
+                    position->second = completed.retained_match_ordinals.value(line);
                 }
                 ordinal = &position->second;
             }
@@ -1134,20 +1087,25 @@ private:
             completed.match_count += static_cast<int>(row.spans.size());
         }
 
-        // The current match in the untouched prefix has already been adjusted
-        // for eviction. A former active match may now be in the appended rows.
-        if (completed.current_row.has_value() && !completed.current_row->active_grid &&
-            completed.current_row->position >= completed.first_retained_ordinal &&
+        // A private pass can have picked a provisional match. Reuse an
+        // eviction-adjusted index only for the exact accepted occurrence.
+        const bool has_identity = refresh_anchor &&
+            terminal_history_handle_has_identity(refresh_anchor->identity.history_handle);
+        if (has_identity && completed.current_row && !completed.current_row->active_grid &&
+            completed.current_row->position >= completed.first_retained_ordinal          &&
+            completed.current_row->position >= refresh_anchor->retained_rewrite_end       &&
             completed.current_row->position < prefix_end)
         {
-            completed.completion_ready = true;
-            return;
+            const auto current = current_match_for_result(completed);
+            if (current && current->identity == refresh_anchor->identity) {
+                return;
+            }
         }
 
         completed.current_row.reset();
         completed.current_row_match_ordinal = 0;
         completed.current_match_number = 0;
-        if (refresh_anchor.has_value()) {
+        if (has_identity) {
             int number = prefix_count;
             for (auto match_row = first_row; match_row != completed.matches.end(); ++match_row) {
                 const auto& [key, row] = *match_row;
@@ -1155,7 +1113,8 @@ private:
                 const int match_ordinal =
                     refresh_anchor->identity.match_ordinal_in_retained_line -
                     row.first_match_ordinal_in_retained_line;
-                if (row.history_handle == refresh_anchor->identity.history_handle &&
+                if ((key.active_grid || key.position >= refresh_anchor->retained_rewrite_end) &&
+                    row.history_handle == refresh_anchor->identity.history_handle &&
                     match_ordinal >= 0 && match_ordinal < row_match_count)
                 {
                     completed.current_row = key;
@@ -1170,11 +1129,23 @@ private:
             const std::int64_t preferred_public_row = refresh_anchor.has_value()
                 ? refresh_anchor->public_row
                 : desired.preferred_public_row;
-            // After eviction the prior public row can point inside the surviving prefix.
-            const bool in_prefix = prefix_count > 0 &&
-                preferred_public_row < static_cast<std::int64_t>(prefix_end - completed.first_retained_ordinal);
-            auto selected = in_prefix ? completed.matches.begin() : first_row;
-            int number = in_prefix ? 1 : prefix_count + 1;
+            // Both ends of the retained prefix have known display indices.
+            // An opening query near the tail can now be inside that prefix
+            // after appends. Count back from the tail instead of walking it all.
+            const auto prefix_rows = prefix_count > 0
+                ? static_cast<std::int64_t>(prefix_end - completed.first_retained_ordinal)
+                : 0;
+            const bool from_front = preferred_public_row <= prefix_rows / 2;
+            auto selected = from_front ? completed.matches.begin() : first_row;
+            int number = from_front ? 1 : prefix_count + 1;
+            while (selected != completed.matches.begin()) {
+                const auto previous = std::prev(selected);
+                if (public_row_for_key(completed, previous->first) < preferred_public_row) {
+                    break;
+                }
+                selected = previous;
+                number -= static_cast<int>(selected->second.spans.size());
+            }
             while (selected != completed.matches.end() &&
                    public_row_for_key(completed, selected->first) <
                        preferred_public_row)
@@ -1190,7 +1161,6 @@ private:
             completed.current_row_match_ordinal = 0;
             completed.current_match_number = number;
         }
-        completed.completion_ready = true;
     }
 
     static std::int64_t public_row_for_key(
@@ -1224,8 +1194,7 @@ private:
             return std::nullopt;
         }
 
-        const search_match_span_t span = row->second.spans[
-            static_cast<std::size_t>(completed.current_row_match_ordinal)];
+        const search_match_span_t span = row->second.spans[completed.current_row_match_ordinal];
         return terminal_search_match_t{
             {
                 completed.source_identity.active_buffer,
@@ -1238,6 +1207,15 @@ private:
             span.first_column,
             span.column_count,
         };
+    }
+
+    static std::optional<refresh_anchor_t> refresh_anchor_for_result(const Result& completed)
+    {
+        const auto match = current_match_for_result(completed);
+        if (!match) {
+            return std::nullopt;
+        }
+        return refresh_anchor_t{match->identity, match->public_row, !completed.current_row->active_grid};
     }
 
     std::optional<terminal_search_match_t> current_match_locked() const
@@ -1395,12 +1373,12 @@ Terminal_search_controller::source_row_handles(
 
 bool Terminal_search_controller::select_next()
 {
-    return !m_searching && m_shared->select_match(true);
+    return !m_searching && m_source_available && !m_query.isEmpty() && m_shared->select_match(true);
 }
 
 bool Terminal_search_controller::select_previous()
 {
-    return !m_searching && m_shared->select_match(false);
+    return !m_searching && m_source_available && !m_query.isEmpty() && m_shared->select_match(false);
 }
 
 std::vector<Terminal_render_search_match_span>
