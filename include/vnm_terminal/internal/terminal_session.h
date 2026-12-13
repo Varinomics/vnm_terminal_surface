@@ -291,6 +291,7 @@ public:
     terminal_grid_size_t grid_size() const;
     std::uint64_t last_processed_sequence() const;
     bool has_selection() const;
+    bool has_selection_visual_lease() const;
     Terminal_selection_result selected_text() const;
     Terminal_selection_anchor_domain selection_anchor_domain() const;
     std::optional<terminal_selection_visual_lease_t> selection_visual_lease() const;

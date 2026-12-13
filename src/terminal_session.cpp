@@ -4021,6 +4021,12 @@ bool Terminal_session::has_selection() const
     return m_selection.has_selection();
 }
 
+bool Terminal_session::has_selection_visual_lease() const
+{
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    return m_selection.visual_lease().has_value();
+}
+
 Terminal_selection_result Terminal_session::selected_text() const
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
@@ -9356,7 +9362,7 @@ void Terminal_session::advance_selection_content_basis_for_model_result(
         forced_drag_failure,
         cache_drag_success);
 
-    const std::optional<terminal_selection_visual_lease_t> prior_lease =
+    const std::optional<terminal_selection_visual_lease_t>& prior_lease =
         m_selection.visual_lease();
     if (!prior_lease.has_value() ||
         m_selection.internal_state() != Terminal_selection_internal_state::ATTACHED)
@@ -9376,6 +9382,12 @@ void Terminal_session::advance_selection_content_basis_for_model_result(
         resolution.status = *forced_failure;
         resolution.translated_lease.reset();
     }
+
+    // Installation or detachment replaces the borrowed lease. Only the trace
+    // needs its prior description once that happens.
+    const bool trace_resolution = selection_trace_requested(m_config.selection_trace_enabled);
+    const QString prior_lease_description =
+        trace_resolution ? selection_trace_visual_lease(prior_lease) : QString();
     m_last_selection_attachment_resolution_status = resolution.status;
     if (resolution.status == Terminal_selection_attachment_resolution_status::TRANSLATED &&
         resolution.translated_lease.has_value())
@@ -9384,7 +9396,7 @@ void Terminal_session::advance_selection_content_basis_for_model_result(
             resolution.translated_lease->selected_range;
         m_selection.install_translated_attachment(
             translated_range,
-            *resolution.translated_lease);
+            std::move(*resolution.translated_lease));
         m_selection_buffer_id = target_source.buffer_id;
     }
     else {
@@ -9392,7 +9404,7 @@ void Terminal_session::advance_selection_content_basis_for_model_result(
     }
     refresh_selection_drag_cached_success_range(target_source);
 
-    if (selection_trace_requested(m_config.selection_trace_enabled)) {
+    if (trace_resolution) {
         write_selection_trace(m_config.selection_trace_enabled,
             QStringLiteral(
                 "session attachment-resolution status=%1 model_status=%2 hold_poison=%3 "
@@ -9415,7 +9427,7 @@ void Terminal_session::advance_selection_content_basis_for_model_result(
                 .arg(selection_trace_recovery_attempts(
                     result.recovery_attempts,
                     result.dropped_recovery_attempts))
-                .arg(selection_trace_visual_lease(prior_lease))
+                .arg(prior_lease_description)
                 .arg(selection_trace_visual_lease(m_selection.visual_lease())));
     }
 }

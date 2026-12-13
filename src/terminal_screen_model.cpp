@@ -3178,20 +3178,26 @@ Terminal_screen_model::resolve_selection_attachment(
         return resolution;
     }
 
-    terminal_selection_visual_lease_t translated = prior_lease;
-    translated.source_content_basis  = target_source.source_content_basis;
-    translated.anchor_domain         = target_source.anchor_domain;
-    translated.session_epoch         = target_source.session_epoch;
-    translated.buffer_id             = target_source.buffer_id;
-    translated.grid_reflow_basis     = target_source.grid_reflow_basis;
-    translated.row_origin_generation = target_source.row_origin_generation;
-    translated.grid_size             = target_source.grid_size;
-    translated.viewport_mapping      = target_source.viewport_mapping;
+    terminal_selection_visual_lease_t translated{
+        .source_content_basis         = target_source.source_content_basis,
+        .anchor_domain                = target_source.anchor_domain,
+        .session_epoch                = target_source.session_epoch,
+        .buffer_id                    = target_source.buffer_id,
+        .grid_reflow_basis            = target_source.grid_reflow_basis,
+        .row_origin_generation        = target_source.row_origin_generation,
+        .grid_size                    = target_source.grid_size,
+        .viewport_mapping             = target_source.viewport_mapping,
+        .selected_range               = prior_lease.selected_range,
+        .anchor                       = prior_lease.anchor,
+        .extent                       = prior_lease.extent,
+        .durable_payload_identity     = prior_lease.durable_payload_identity,
+        .provisional_payload_identity = prior_lease.provisional_payload_identity,
+        .selected_lines               = std::move(final_lines),
+    };
     translated.selected_range.start.row += uniform_delta;
     translated.selected_range.end.row   += uniform_delta;
     translated.anchor.row                += uniform_delta;
     translated.extent.row                += uniform_delta;
-    translated.selected_lines = std::move(final_lines);
 
     resolution.status = Terminal_selection_attachment_resolution_status::TRANSLATED;
     resolution.translated_lease = std::move(translated);
