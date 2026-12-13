@@ -40,9 +40,18 @@ use the shared LCD contract; the surface's QML enum is only the request boundary
 
 The MSDF fragment imports the filter from `vnm_msdf_text`'s installed
 `share/vnm_msdf_text/shaders` directory (or its source `shaders` directory).
-Regenerate its checked-in package by running `tools/bake_msdf_shader.cmake`
-with `QSB`, `MSDF_SHADER_DIR`, and a build-tree `STAGING_DIR` defined. Run this
-shader compilation through `queued-build --slots 1` on managed build hosts.
+The checked-in MSDF vertex and fragment packages carry Shader Model 5.0 DXBC
+so Direct3D can create the first text pipeline without compiling HLSL.
+Both packages retain SPIR-V, GLSL ES 100, desktop GLSL 120 and 150, and
+Metal 1.2. The vertex package also includes desktop GLSL 330.
+
+Regenerate both packages on Windows with the Windows SDK's `fxc.exe` on
+`PATH`. Run `tools/bake_msdf_shader.cmake` with `QSB`, `MSDF_SHADER_DIR`,
+and a build-tree `STAGING_DIR` defined. On managed hosts, run
+the configured preflight before using `queued-build --slots 1` for the
+script. Qt Shader Baker's `--fxc` option transfers the native register
+bindings to the bytecode. The script verifies both DXBC outputs in fresh
+staging before updating either checked-in package.
 
 The glyph coverage atlas is a texture array, so its OpenGL ES program requires
 GLSL ES 3.00. `atlas_glyph.vert.qsb` and
