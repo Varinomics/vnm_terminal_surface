@@ -10046,15 +10046,21 @@ bool test_canvas_instance_uploads(QRhi& rhi)
     const auto failed = draw(false);
     term::qsg_atlas_clear_resource_prepare_failure_for_testing();
     ok &= check(failed == green && glyphs.uploaded_bytes == 0 &&
+            !report.coverage_upload_recorded &&
             report.render_canvas_frame_generation == committed &&
             canvas.rendered_frame_generation() == committed,
-        "a rejected prepare preserves both the preceding pixels and their generation");
+        "a rejected glyph insertion preserves the preceding pixels without updating coverage");
     install();
     const auto recovered = draw();
     ok &= check(recovered != edited && recovered != green && glyphs.full_upload &&
             report.render.coverage_texture_uploaded,
         "retrying a new glyph after rejection refreshes the buffer and the glyph atlas");
 
+    frame->cells[11].text = QStringLiteral("W");
+    install();
+    ok &= check(draw() == edited && !report.coverage_upload_recorded,
+        "inserting a glyph leaves previously resident text unchanged");
+    frame->cells[11].text = QStringLiteral("Q");
     ++frame->rows;
     frame->content_height += frame->cell_height;
     frame->cells.push_back({3, 0, 1, 0U, QStringLiteral("A")});
@@ -10066,6 +10072,64 @@ bool test_canvas_instance_uploads(QRhi& rhi)
     install();
     ok &= check(draw() == grown && glyphs.full_upload,
         "a new owner seeds its own buffer even when all pixels match");
+
+    // The resized font still fits the same atlas page. A rejected font change
+    // must not write new glyphs over the slots of the committed font.
+    const auto previous_epoch = report.cache.epoch;
+    const auto previous_page  = report.cache.page_size;
+    canvas.set_font_size(36.0);
+    ++frame->sequence;
+    frame->rows        = 2;
+    frame->columns     = 4;
+    frame->cell_width  = 24.0;
+    frame->cell_height = 48.0;
+    frame->cells.clear();
+    for (int i = 0; i < 8; ++i) {
+        frame->cells.push_back({i / 4, i % 4, 1, 0U,
+            QString(1, QChar(static_cast<char16_t>('A' + i)))});
+    }
+    term::qsg_atlas_fail_resource_prepare_for_snapshot_sequence_for_testing(frame->sequence);
+    install();
+    const auto rejected_epoch = draw(false);
+    term::qsg_atlas_clear_resource_prepare_failure_for_testing();
+    ok &= check(rejected_epoch == grown && !report.coverage_upload_recorded,
+        "a failed replacement keeps the old epoch drawable without submitting new coverage");
+    install();
+    const auto large = draw();
+    ok &= check(large != grown && report.cache.epoch != previous_epoch &&
+            report.cache.page_size == previous_page && report.coverage_upload_recorded,
+        "a new font epoch refreshes coverage even at the same page dimensions");
+
+    // Insert several new slots per frame until the original page fills. A
+    // replay must render every batch identically, including after growth.
+    const int original_pages = report.cache.page_count;
+    const auto original_cells = frame->cells;
+    std::vector<std::pair<std::vector<vnm_terminal::Terminal_canvas_cell>, QByteArray>> batches;
+    for (int block = 0; block < 16 && report.cache.page_count == original_pages; ++block) {
+        const int first = (block < 8 ? 0x00c0 : 0x0410) + (block % 8) * 8;
+        for (int i = 0; i < 8; ++i) {
+            frame->cells[i].text = QString(1, QChar(static_cast<char16_t>(first + i)));
+        }
+        ++frame->sequence;
+        install();
+        batches.emplace_back(frame->cells, draw());
+        ok &= check(report.coverage_upload_recorded && report.warm_lazy.lazy_inserts > 1,
+            "a batch of new glyphs reaches the atlas");
+    }
+    ok &= check(report.cache.page_count > original_pages,
+        "distinct visible glyphs exercise texture array growth");
+    for (const auto& [cells, pixels] : batches) {
+        frame->cells = cells;
+        ++frame->sequence;
+        install();
+        ok &= check(draw() == pixels && !report.coverage_upload_recorded,
+            "all newly appended glyph slots survive growth and replay");
+    }
+    frame->cells = original_cells;
+    ++frame->sequence;
+    install();
+    ok &= check(draw() == large && !report.coverage_upload_recorded,
+        "the original glyphs remain available after the array grows");
     return ok;
 }
 
