@@ -144,11 +144,12 @@ bool is_single_width_non_ascii_bmp(QChar character)
     return width_for_codepoint(static_cast<char32_t>(codepoint)).cells == 1;
 }
 
-template <typename Cell>
-void write_search_row_text(
+template <typename Cell, typename Visit_cell>
+bool write_search_row_text(
     const std::vector<Cell>&  cells,
     std::size_t               source_width,
-    Terminal_search_row_text& out_text)
+    Terminal_search_row_text& out_text,
+    Visit_cell                visit_cell)
 {
     out_text.source_width = static_cast<std::int32_t>(source_width);
     out_text.units.reserve(source_width);
@@ -156,7 +157,13 @@ void write_search_row_text(
     int       next_column  = 0;
     for (int column = 0; column < column_count; ++column) {
         const Cell& cell = cells[static_cast<std::size_t>(column)];
-        if (!cell.occupied || cell.wide_continuation || cell.text.isEmpty()) {
+        if (!cell.occupied) {
+            continue;
+        }
+        if (!visit_cell(column, cell)) {
+            return false;
+        }
+        if (cell.wide_continuation || cell.text.isEmpty()) {
             continue;
         }
 
@@ -169,6 +176,7 @@ void write_search_row_text(
         out_text.append_cell_text(cell.text, column, end_column);
         next_column = std::max(next_column, end_column);
     }
+    return true;
 }
 
 terminal_history_handle_t retained_history_handle_from_provenance(
@@ -10739,6 +10747,20 @@ Terminal_screen_model::retained_history_ordinal_range() const
     };
 }
 
+void Terminal_search_row_presentation::append(
+    int                        column,
+    const Terminal_text_style& style,
+    const QByteArray&          hyperlink_key)
+{
+    if (!runs.empty() && runs.back().end_column == column &&
+        runs.back().style == style && runs.back().hyperlink_key == hyperlink_key)
+    {
+        ++runs.back().end_column;
+        return;
+    }
+    runs.push_back({column, column + 1, style, hyperlink_key});
+}
+
 bool Terminal_screen_model::search_row_text(
     Terminal_buffer_id        buffer_id,
     int                       logical_row,
@@ -10748,34 +10770,32 @@ bool Terminal_screen_model::search_row_text(
 }
 
 bool Terminal_screen_model::search_source_row_text(
-    Terminal_buffer_id        buffer_id,
-    int                       logical_row,
-    Terminal_search_row_text& out_text,
-    std::uint64_t*            out_active_image_revision) const
+    Terminal_buffer_id           buffer_id,
+    int                          logical_row,
+    Terminal_search_row_text&    out_text,
+    Terminal_search_row_capture* active_capture) const
 {
-    return search_row_text_impl(buffer_id, logical_row, false, out_text, out_active_image_revision);
+    return search_row_text_impl(buffer_id, logical_row, false, out_text, active_capture);
 }
 
 bool Terminal_screen_model::search_row_text_impl(
-    Terminal_buffer_id        buffer_id,
-    int                       logical_row,
-    bool                      current_geometry,
-    Terminal_search_row_text& out_text,
-    std::uint64_t*            out_active_image_revision) const
+    Terminal_buffer_id           buffer_id,
+    int                          logical_row,
+    bool                         current_geometry,
+    Terminal_search_row_text&    out_text,
+    Terminal_search_row_capture* active_capture) const
 {
     out_text.clear();
-    if (out_active_image_revision != nullptr) {
-        *out_active_image_revision = 0U;
-    }
     if (logical_row < 0) {
         return false;
     }
 
     // Borrow the active row once. Its text generation can stay the same
-    // when an image is placed in otherwise empty cells.
-    const auto active_cells = [out_active_image_revision](const Terminal_screen_row& row) {
-        if (out_active_image_revision != nullptr && row.image_slice != nullptr) {
-            *out_active_image_revision = row.image_slice->revision;
+    // across style, hyperlink and image changes.
+    const auto active_cells = [active_capture](const Terminal_screen_row& row) {
+        if (active_capture != nullptr) {
+            active_capture->presentation.image_revision = row.image_slice ? row.image_slice->revision : 0U;
+            active_capture->presentation.runs.clear();
         }
         return &row.cells;
     };
@@ -10802,8 +10822,8 @@ bool Terminal_screen_model::search_row_text_impl(
         // The search source uses the physical spans stored in history, even
         // for a wide glyph clipped to a single column before the row retired.
         if (!current_geometry) {
-            write_search_row_text(record->cells, record->cells.size(), out_text);
-            return true;
+            return write_search_row_text(record->cells, record->cells.size(), out_text,
+                [](int, const auto&) { return true; });
         }
 
         materialized = retained_row_record_from_history_row_record(std::move(*record)).row;
@@ -10823,8 +10843,43 @@ bool Terminal_screen_model::search_row_text_impl(
     const std::vector<Cell>& visual_row = current_geometry
         ? row_cells_for_current_geometry(*source_cells, visual_projection)
         : *source_cells;
-    write_search_row_text(visual_row, source_cells->size(), out_text);
-    return true;
+    const auto capture_presentation = [&](int column, const Cell& cell) {
+        if (active_capture == nullptr ||
+            (cell.style_id == k_default_terminal_style_id &&
+             cell.hyperlink_id == k_no_terminal_hyperlink_id))
+        {
+            return true;
+        }
+        // Adjacent cells in this live row share the same ID tables. Extend
+        // the proven run without resolving the same style and link again.
+        auto& runs = active_capture->presentation.runs;
+        if (!runs.empty() && runs.back().end_column == column) {
+            const Cell& previous = visual_row[static_cast<std::size_t>(column - 1)];
+            if (previous.style_id == cell.style_id && previous.hyperlink_id == cell.hyperlink_id) {
+                ++runs.back().end_column;
+                return true;
+            }
+        }
+        if (cell.style_id >= m_styles.size()) {
+            return false;
+        }
+        const auto& style = m_styles[cell.style_id];
+        if (cell.hyperlink_id == k_no_terminal_hyperlink_id) {
+            active_capture->presentation.append(column, style, {});
+            return true;
+        }
+        auto& keys = active_capture->hyperlink_keys;
+        if (!keys.has_value()) {
+            keys = active_hyperlink_identity_keys_by_id();
+        }
+        const auto found = keys->find(cell.hyperlink_id);
+        if (found == keys->end()) {
+            return false;
+        }
+        active_capture->presentation.append(column, style, found->second);
+        return true;
+    };
+    return write_search_row_text(visual_row, source_cells->size(), out_text, capture_presentation);
 }
 
 std::optional<std::vector<Terminal_screen_model::Cell>>

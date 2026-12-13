@@ -22738,6 +22738,133 @@ bool test_terminal_search_held_active_match_after_history_scroll()
     return ok;
 }
 
+bool test_terminal_search_held_cell_presentation()
+{
+    const QByteArray hidden_uri = QByteArrayLiteral("https://hidden.example");
+    bool ok = true;
+    for (const bool hyperlink : {false, true}) {
+        std::unique_ptr<term::Terminal_session> session;
+        Scripted_backend* backend = make_session(session);
+        ok &= check(session->start(launch_config_with_grid(2, 24)).code ==
+            term::Terminal_session_result_code::ACCEPTED, "held presentation search session starts");
+        ok &= check(backend->emit_output(QByteArrayLiteral(
+                "history-first\r\nhistory-second\r\nactive-needleX\r\nsafe-tail")),
+            "publish a plain cell outside the match");
+        const auto initial = session->latest_render_snapshot();
+        const auto* original = initial ? snapshot_cell_with_text(*initial, QStringLiteral("X")) : nullptr;
+        ok &= check(original && original->style_id == term::k_default_terminal_style_id &&
+                    original->hyperlink_id == term::k_no_terminal_hyperlink_id,
+            "the original cell is unstyled and unlinked");
+        ok &= check(session->scroll_viewport_lines(2).action ==
+            term::Terminal_viewport_scroll_action::VIEWPORT_MOVED,
+            "move the active match outside the published viewport");
+        ok &= check(backend->emit_output(QByteArrayLiteral("\x1b[?2026h")) &&
+                    backend->emit_output(hyperlink
+                        ? QByteArrayLiteral("\x1b[1;14H\x1b]8;;https://hidden.example\x1b\\X\x1b]8;;\x1b\\")
+                        : QByteArrayLiteral("\x1b[1;14H\x1b[31mX")),
+            "rewrite the same character with hidden presentation changes");
+        session->set_search_query(QStringLiteral("active-needle"));
+        ok &= check(session->wait_for_search_idle_for_testing(std::chrono::seconds(5)),
+            "the search for the previously published active row finishes");
+        (void)session->process_search_events();
+        const auto held = session->latest_render_snapshot();
+        const auto* cell = held ? snapshot_cell_with_text(*held, QStringLiteral("X")) : nullptr;
+        const auto status = session->search_result_state().status;
+        ok &= check(held && !snapshot_has_hyperlink_uri(*held, hidden_uri) &&
+            ((status == term::Terminal_search_result_status::SOURCE_UNAVAILABLE && !cell) ||
+             (status == term::Terminal_search_result_status::MATCH && cell &&
+              cell->style_id == term::k_default_terminal_style_id &&
+              cell->hyperlink_id == term::k_no_terminal_hyperlink_id)),
+            hyperlink
+                ? "a held search reveal cannot publish the hidden hyperlink outside the match"
+                : "a held search reveal cannot publish the hidden color outside the match");
+        ok &= check(backend->emit_output(QByteArrayLiteral("\x1b[?2026l")) &&
+                    session->wait_for_search_completion_for_testing(std::chrono::seconds(5)) &&
+                    session->search_next(),
+            "release makes the updated occurrence searchable");
+        const auto released = session->latest_render_snapshot();
+        const auto* updated = released ? snapshot_cell_with_text(*released, QStringLiteral("X")) : nullptr;
+        ok &= check(updated && (hyperlink
+                ? updated->hyperlink_id != term::k_no_terminal_hyperlink_id &&
+                    snapshot_has_hyperlink_uri(*released, hidden_uri)
+                : updated->style_id != term::k_default_terminal_style_id),
+            "the presentation change is visible after release");
+    }
+    return ok;
+}
+
+bool test_terminal_search_held_retired_presentation()
+{
+    std::unique_ptr<term::Terminal_session> session;
+    Scripted_backend* backend = make_session(session);
+    bool ok = check(session->start(launch_config_with_grid(2, 24)).code ==
+        term::Terminal_session_result_code::ACCEPTED, "retired presentation search session starts");
+    ok &= check(backend->emit_output(QByteArrayLiteral(
+            "\x1b[32mhistory-first\x1b[0m\r\nhistory-second\r\n"
+            "active-needle\x1b[31m\x1b]8;;https://safe.example\x1b\\X \xe6\xbc\xa2"
+            "\x1b]8;;\x1b\\\x1b[0m\r\nsafe-tail")) &&
+        session->scroll_viewport_lines(2).action == term::Terminal_viewport_scroll_action::VIEWPORT_MOVED,
+        "publish a history viewport away from a styled active row");
+    const auto published = session->latest_render_snapshot();
+    ok &= check(backend->emit_output(QByteArrayLiteral(
+            "\x1b[?2026h\x1b[2;1H\r\n\x1b[34m\x1b]8;;https://hidden.example\x1b\\Z\x1b]8;;\x1b\\")),
+        "retire the unchanged active row and style an unrelated hidden row");
+    session->set_search_query(QStringLiteral("active-needle"));
+    ok &= check(session->wait_for_search_completion_for_testing(std::chrono::seconds(5)),
+        "the retired row still has its original appearance and can be revealed");
+    const auto held = session->latest_render_snapshot();
+    const auto* cell = held ? snapshot_cell_with_text(*held, QStringLiteral("X")) : nullptr;
+    ok &= check(cell && cell->style_id < held->styles.size() &&
+                held->styles[cell->style_id].foreground.kind ==
+                    term::Terminal_color_ref_kind::PALETTE_INDEX &&
+                held->styles[cell->style_id].foreground.palette_index == 1U &&
+                snapshot_has_hyperlink_uri(*held, QByteArrayLiteral("https://safe.example")) &&
+                !snapshot_has_hyperlink_uri(*held, QByteArrayLiteral("https://hidden.example")),
+        "a held reveal preserves the original style and link after history remapping");
+    ok &= check(held && std::none_of(held->styles.begin(), held->styles.end(),
+            [](const term::Terminal_text_style& style) {
+                return style.foreground.kind == term::Terminal_color_ref_kind::PALETTE_INDEX &&
+                    style.foreground.palette_index == 4U;
+            }),
+        "a held reveal excludes styles introduced only in unrelated hidden output");
+    ok &= check(held && published && published->mouse_input && held->mouse_input == published->mouse_input,
+        "a held reveal preserves the published mouse source across hidden retirement");
+    ok &= check(session->search_next(), "a proven styled row still supports held navigation");
+    return ok;
+}
+
+bool test_terminal_search_held_repainted_blank()
+{
+    std::unique_ptr<term::Terminal_session> session;
+    Scripted_backend* backend = make_session(session);
+    bool ok = check(session->start(launch_config_with_grid(2, 24)).code ==
+        term::Terminal_session_result_code::ACCEPTED, "styled blank search session starts");
+    ok &= check(backend->emit_output(QByteArrayLiteral(
+            "history-first\r\nhistory-second\r\nactive-needle\x1b[41m \x1b[0m\r\nsafe-tail")),
+        "publish a typed blank with a red background after the match");
+    const auto published = session->latest_render_snapshot();
+    const auto* blank = published ? snapshot_cell_with_text(*published, QStringLiteral(" ")) : nullptr;
+    ok &= check(blank && blank->style_id != term::k_default_terminal_style_id,
+        "the typed blank is visibly styled");
+    ok &= check(session->scroll_viewport_lines(2).action ==
+            term::Terminal_viewport_scroll_action::VIEWPORT_MOVED &&
+        backend->emit_output(QByteArrayLiteral("\x1b[?2026h\x1b[1;14H \x1b[2;1H\r\n")),
+        "remove the style without changing the blank and retire the row during the hold");
+    session->set_search_query(QStringLiteral("active-needle"));
+    ok &= check(session->wait_for_search_idle_for_testing(std::chrono::seconds(5)),
+        "the search for the styled blank row finishes");
+    (void)session->process_search_events();
+    const auto held = session->latest_render_snapshot();
+    const auto* revealed = held ? snapshot_cell_with_text(*held, QStringLiteral(" ")) : nullptr;
+    const auto status = session->search_result_state().status;
+    ok &= check(held && ((status == term::Terminal_search_result_status::SOURCE_UNAVAILABLE && !revealed) ||
+        (status == term::Terminal_search_result_status::MATCH && revealed && blank &&
+            revealed->style_id < held->styles.size() && blank->style_id < published->styles.size() &&
+            held->styles[revealed->style_id] == published->styles[blank->style_id])),
+        "a formerly active row cannot reveal the removal of a blank's background during the hold");
+    return ok;
+}
+
 bool test_terminal_search_completed_held_reveal_survives_release()
 {
     enum class Held_action
@@ -24345,6 +24472,9 @@ int main(int argc, char** argv)
     ok &= test_terminal_search_retained_history_reset_and_refill();
     ok &= test_terminal_search_history_reset_across_synchronized_callbacks();
     ok &= test_terminal_search_held_active_match_after_history_scroll();
+    ok &= test_terminal_search_held_cell_presentation();
+    ok &= test_terminal_search_held_retired_presentation();
+    ok &= test_terminal_search_held_repainted_blank();
     ok &= test_terminal_search_completed_held_reveal_survives_release();
     ok &= test_terminal_search_synchronized_output_source_safety();
     ok &= test_exit_failed_start_and_double_stop();

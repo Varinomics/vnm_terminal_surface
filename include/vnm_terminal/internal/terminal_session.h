@@ -1249,7 +1249,7 @@ private:
                                                            m_queued_search_retained_range;
     std::optional<terminal_search_source_identity_t>
                                                            m_queued_search_source_identity;
-    std::vector<std::uint64_t>                             m_queued_search_active_image_revisions;
+    std::vector<Terminal_search_row_presentation>          m_queued_search_active_presentations;
     std::uint64_t                                          m_search_source_revision = 0U;
     std::optional<std::uint64_t>                           m_pending_search_rewrite_end;
     bool                                                   m_search_reveal_pending = false;

@@ -21,6 +21,7 @@
 #include <deque>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <set>
 #include <utility>
@@ -130,6 +131,78 @@ void note_search_history_reset(
             rewrite_end = 0U;
         }
     }
+}
+
+// The candidate comes from the live model. Rows that were active at the
+// last publication can be repainted without changing their text generation.
+// Compare their presentation by value, even if they now use history IDs.
+bool verify_held_search_presentation(
+    Terminal_render_snapshot&                        snapshot,
+    std::int64_t                                     retained_rows,
+    std::span<const Terminal_search_row_presentation> active_rows)
+{
+    // The model copies its entire style table, including hidden additions.
+    // Keep only the styles referenced by the proven viewport.
+    std::vector<Terminal_text_style> styles{make_default_terminal_text_style()};
+    std::map<Terminal_style_id, Terminal_style_id> style_ids;
+    Terminal_search_row_presentation actual;
+    auto cell = snapshot.cells.begin();
+    for (int row = 0; row < snapshot.grid_size.rows; ++row) {
+        const auto logical_row =
+            snapshot.visible_line_provenance[static_cast<std::size_t>(row)].logical_row;
+        const Terminal_search_row_presentation* expected = nullptr;
+        if (logical_row >= retained_rows) {
+            const auto active_row = static_cast<std::size_t>(logical_row - retained_rows);
+            const auto image      = render_snapshot_row_image(snapshot, row);
+            if (active_row >= active_rows.size() ||
+                active_rows[active_row].image_revision != (image ? image->revision : 0U))
+            {
+                return false;
+            }
+            expected = &active_rows[active_row];
+            actual.runs.clear();
+        }
+
+        while (cell != snapshot.cells.end() && cell->position.row == row) {
+            auto& current = *cell++;
+            if (current.style_id == k_default_terminal_style_id &&
+                current.hyperlink_id == k_no_terminal_hyperlink_id)
+            {
+                continue;
+            }
+            if (current.style_id >= snapshot.styles.size()) {
+                return false;
+            }
+            const auto& style = snapshot.styles[current.style_id];
+            if (expected != nullptr) {
+                if (current.hyperlink_id == k_no_terminal_hyperlink_id) {
+                    actual.append(current.position.column, style, {});
+                }
+                else {
+                    const auto index = static_cast<std::size_t>(current.hyperlink_id - 1U);
+                    if (index >= snapshot.hyperlinks.size() ||
+                        snapshot.hyperlinks[index].hyperlink_id != current.hyperlink_id)
+                    {
+                        return false;
+                    }
+                    actual.append(current.position.column, style, snapshot.hyperlinks[index].identity_key);
+                }
+            }
+            if (current.style_id != k_default_terminal_style_id) {
+                const auto [it, inserted] = style_ids.try_emplace(
+                    current.style_id, static_cast<Terminal_style_id>(styles.size()));
+                if (inserted) {
+                    styles.push_back(style);
+                }
+                current.style_id = it->second;
+            }
+        }
+        if (expected != nullptr && expected->runs != actual.runs) {
+            return false;
+        }
+    }
+    snapshot.styles = std::move(styles);
+    return cell == snapshot.cells.end();
 }
 
 bool backend_callback_drain_deadline_reached(
@@ -8480,7 +8553,7 @@ void Terminal_session::initialize_screen_model(terminal_grid_size_t grid_size)
     m_search.clear();
     m_queued_search_retained_range.reset();
     m_queued_search_source_identity.reset();
-    m_queued_search_active_image_revisions.clear();
+    m_queued_search_active_presentations.clear();
     m_search_source_revision        = 0U;
     m_pending_search_rewrite_end.reset();
     m_search_reveal_pending         = false;
@@ -10566,19 +10639,18 @@ void Terminal_session::update_search_source_from_published_model(
             delta.kind == Terminal_backing_delta_kind::MODE_TRANSITIONED;
     }
 
+    const bool grid_changed = !m_queued_search_source_identity.has_value() ||
+        !grid_sizes_match(m_queued_search_source_identity->grid_size, update.identity.grid_size);
     update.reset_active_rows =
         retained_spine_reset                                      ||
         column_reflowed                                           ||
         update.rescan_all_rows                                    ||
         !model_result.dirty_rows_have_stable_mutation_identity    ||
-        !m_queued_search_source_identity.has_value()               ||
+        grid_changed                                              ||
         m_queued_search_source_identity->active_buffer !=
             update.identity.active_buffer                         ||
         m_queued_search_source_identity->active_buffer_epoch !=
-            update.identity.active_buffer_epoch                   ||
-        !grid_sizes_match(
-            m_queued_search_source_identity->grid_size,
-            update.identity.grid_size);
+            update.identity.active_buffer_epoch;
 
     update.retained_rows.reserve(static_cast<std::size_t>(
         retained_range.end_ordinal - first_new_ordinal));
@@ -10612,7 +10684,10 @@ void Terminal_session::update_search_source_from_published_model(
         ? std::vector<int>{}
         : model_result.dirty_rows;
     if (update.reset_active_rows) {
-        m_queued_search_active_image_revisions.resize(
+        if (grid_changed) {
+            m_queued_search_active_presentations.clear();
+        }
+        m_queued_search_active_presentations.resize(
             static_cast<std::size_t>(safe_basis.grid_size.rows));
         active_rows_to_capture.reserve(
             static_cast<std::size_t>(safe_basis.grid_size.rows));
@@ -10621,6 +10696,7 @@ void Terminal_session::update_search_source_from_published_model(
         }
     }
     update.active_rows.reserve(active_rows_to_capture.size());
+    std::optional<terminal_hyperlink_identity_by_id_t> hyperlink_keys;
     for (int active_row : active_rows_to_capture) {
         if (active_row < 0 || active_row >= safe_basis.grid_size.rows) {
             continue;
@@ -10633,12 +10709,16 @@ void Terminal_session::update_search_source_from_published_model(
                 safe_basis.viewport.active_buffer,
                 logical_row);
         Terminal_search_source_row row;
+        Terminal_search_row_capture capture{
+            m_queued_search_active_presentations[static_cast<std::size_t>(active_row)],
+            hyperlink_keys,
+        };
         if (!history_handle.has_value() ||
             !m_screen_model->search_source_row_text(
                 safe_basis.viewport.active_buffer,
                 logical_row,
                 row.text,
-                &m_queued_search_active_image_revisions[static_cast<std::size_t>(active_row)]))
+                &capture))
         {
             m_queued_search_source_identity.reset();
             m_search.set_source_unavailable(m_search.query());
@@ -10934,15 +11014,9 @@ bool Terminal_session::publish_bounded_safe_search_viewport(
             return false;
         }
         provenance.logical_row = first_safe_public_row + row;
-        if (provenance.logical_row >= retained_rows) {
-            const auto active_row = static_cast<std::size_t>(provenance.logical_row - retained_rows);
-            const auto image      = render_snapshot_row_image(snapshot, row);
-            if (active_row >= m_queued_search_active_image_revisions.size() ||
-                m_queued_search_active_image_revisions[active_row] != (image ? image->revision : 0U))
-            {
-                return false;
-            }
-        }
+    }
+    if (!verify_held_search_presentation(snapshot, retained_rows, m_queued_search_active_presentations)) {
+        return false;
     }
 
     const Terminal_render_snapshot& safe_basis = *m_latest_content_render_snapshot;
@@ -10970,6 +11044,7 @@ bool Terminal_session::publish_bounded_safe_search_viewport(
     snapshot.presentation_offset_from_tail = m_canvas_presentation_rows > 0
         ? canvas_viewport.offset_from_tail : -1;
     snapshot.color_state                = safe_basis.color_state;
+    snapshot.mouse_input                = safe_basis.mouse_input;
     snapshot.cursor                     = safe_basis.cursor;
     snapshot.cursor.position.row += first_public_row_for_viewport(safe_basis.viewport) -
         first_public_row_for_viewport(snapshot.viewport);

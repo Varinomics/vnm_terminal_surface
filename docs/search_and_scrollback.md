@@ -104,10 +104,12 @@ Revealing an offscreen match materializes at most one viewport from live
 backing, and only after every row handle, including its content generation,
 exactly matches the published corpus. A rewritten retained row loses that
 proof even if its text is unchanged. For rows that were active at publication,
-the image revision must also match, even if the row has since entered history.
+the image revision, styles and hyperlink identities of occupied cells must
+also match, including styled spaces and rows that have since entered history.
 Search verifies that the current public viewport actually shows the match
 before reusing it for a reveal. A newly materialized viewport uses the
-published coordinates and metadata, so hidden rows cannot enter it. A
+published coordinates and mouse source. Its style and hyperlink tables include
+only the default style and entries used by verified rows. A
 successfully revealed viewport remains the release-visible viewport unless a
 newer accepted viewport, input, query, or navigation action supersedes it. If no
 safe source has been published, or eviction, reset, reflow, or mutation
