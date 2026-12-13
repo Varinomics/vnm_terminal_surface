@@ -1,4 +1,5 @@
 #include "vnm_terminal/internal/terminal_search.h"
+#include "vnm_terminal/internal/hierarchical_profiler.h"
 
 #include <QByteArray>
 #include <QHash>
@@ -566,6 +567,7 @@ struct Terminal_search_controller::Shared_state
 
     bool select_match(bool forward)
     {
+        VNM_TERMINAL_PROFILE_SCOPE("Terminal_search_controller::select_match");
         std::lock_guard<std::mutex> lock(result_mutex);
         if (result.matches.empty()) {
             return false;

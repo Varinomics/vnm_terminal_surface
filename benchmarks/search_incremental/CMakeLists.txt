@@ -51,6 +51,7 @@ if(vnm_terminal_surface_testing_enabled AND TARGET vnm_terminal_search_increment
             "--columns" "80"
             "--published-lines" "8"
             "--match-stride" "17"
+            "--navigation-steps" "2048"
             "--validate-json"
             "--quiet"
     )

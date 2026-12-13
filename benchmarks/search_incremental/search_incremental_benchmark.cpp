@@ -1,4 +1,5 @@
 #include "vnm_terminal/internal/terminal_session.h"
+#include "vnm_terminal/internal/hierarchical_profiler.h"
 
 #include <QByteArray>
 #include <QFile>
@@ -55,6 +56,7 @@ struct App_options
     int     scrollback_limit = k_default_scrollback_limit;
     int     published_lines  = k_default_published_lines;
     int     match_stride     = k_default_match_stride;
+    int     navigation_steps = 0;
     QString query            = QStringLiteral("needle");
     bool    validate_json    = false;
     bool    quiet            = false;
@@ -115,6 +117,8 @@ struct Attempt_result
     qint64        reflow_widen_ns                         = 0;
     qint64        reflow_narrow_ns                        = 0;
     std::optional<dense_result_probe_t> dense_result;
+    QJsonArray navigation_samples;
+    QJsonArray navigation_profile;
     std::optional<qint64> rss_pre_seed_bytes;
     std::optional<qint64> rss_post_seed_bytes;
     std::optional<qint64> rss_post_no_query_publications_bytes;
@@ -332,7 +336,152 @@ std::vector<qint64> emit_line_burst(
     return samples;
 }
 
-Attempt_result run_attempt(const App_options& options)
+struct navigation_location_t
+{
+    int           ordinal            = 0;
+    std::uint64_t retained_line_id   = 0U;
+    std::uint64_t content_generation = 0U;
+    int           first_column       = 0;
+
+    friend bool operator==(const navigation_location_t&, const navigation_location_t&) = default;
+};
+
+std::optional<navigation_location_t> navigation_location(const term::Terminal_session& session)
+{
+    const auto snapshot = session.latest_render_snapshot_handle();
+    if (!snapshot) {
+        return std::nullopt;
+    }
+    const auto current = std::find_if(snapshot->search_match_spans.begin(),
+        snapshot->search_match_spans.end(), [](const auto& span) { return span.current; });
+    if (current == snapshot->search_match_spans.end() || current->row < 0 ||
+        static_cast<std::size_t>(current->row) >= snapshot->visible_line_provenance.size() ||
+        std::count_if(snapshot->search_match_spans.begin(), snapshot->search_match_spans.end(),
+            [](const auto& span) { return span.current; }) != 1)
+    {
+        return std::nullopt;
+    }
+    const term::Terminal_render_snapshot_row_content_view rows(*snapshot);
+    if (rows.row_text(current->row, current->first_column,
+            current->first_column + current->column_count, false) !=
+        QString::fromLatin1(k_dense_query))
+    {
+        return std::nullopt;
+    }
+    const auto& line = snapshot->visible_line_provenance[static_cast<std::size_t>(current->row)];
+    return navigation_location_t{
+        session.search_result_state().current_match,
+        line.retained_line_id,
+        line.content_generation,
+        current->first_column,
+    };
+}
+
+void append_navigation_profile(
+    QJsonArray&                        output,
+    const term::Profile_node_snapshot& node,
+    const QString&                     parent_path = {})
+{
+    const QString name = QString::fromStdString(node.name);
+    const QString path = parent_path.isEmpty() ? name : parent_path + QLatin1Char('/') + name;
+    output.push_back(QJsonObject{
+        {QStringLiteral("scope"), name},
+        {QStringLiteral("path"), path},
+        {QStringLiteral("calls"), static_cast<qint64>(node.call_count)},
+        {QStringLiteral("total_ns"), static_cast<qint64>(node.total_time.count())},
+        {QStringLiteral("self_ns"), static_cast<qint64>(node.self_time.count())},
+        {QStringLiteral("max_ns"), static_cast<qint64>(node.max_time.count())},
+    });
+    for (const auto& child : node.children) {
+        append_navigation_profile(output, child, path);
+    }
+}
+
+bool measure_navigation(
+    term::Terminal_session& session,
+    int                     steps,
+    bool                    forward_first,
+    Attempt_result&         result)
+{
+    if (steps == 0) {
+        return true;
+    }
+    const auto initial = navigation_location(session);
+    if (!initial) {
+        result.error = QStringLiteral("navigation has no published current match");
+        return false;
+    }
+    const int match_count = session.search_result_state().match_count;
+    navigation_location_t previous = *initial;
+    std::vector<navigation_location_t> locations{*initial};
+    locations.reserve(static_cast<std::size_t>(steps) + 1U);
+    term::Hierarchical_profiler profiler;
+    term::Active_profiler_binding binding(&profiler);
+    for (int leg = 0; leg < 2; ++leg) {
+        const bool forward = leg == 0 ? forward_first : !forward_first;
+        for (int step = 0; step < steps; ++step) {
+            const auto before = session.latest_render_snapshot_handle();
+            const int ordinal_before = session.search_result_state().current_match;
+            const auto generation_before = session.render_snapshot_generation();
+            const auto start = steady_clock_t::now();
+            const bool accepted = forward ? session.search_next() : session.search_previous();
+            const qint64 elapsed = elapsed_nanoseconds(start, steady_clock_t::now());
+            const auto location = navigation_location(session);
+            const auto after = session.latest_render_snapshot_handle();
+            const auto generation_after = session.render_snapshot_generation();
+            const int expected_ordinal = forward
+                ? (ordinal_before == match_count ? 1 : ordinal_before + 1)
+                : (ordinal_before == 1 ? match_count : ordinal_before - 1);
+            if (!accepted || !location || location->ordinal != expected_ordinal ||
+                session.search_result_state().match_count != match_count ||
+                generation_after <= generation_before)
+            {
+                result.error = QStringLiteral("navigation did not publish the expected match");
+                return false;
+            }
+            if (match_count > 1 &&
+                location->retained_line_id   == previous.retained_line_id &&
+                location->content_generation == previous.content_generation &&
+                location->first_column       == previous.first_column)
+            {
+                result.error = QStringLiteral("navigation left the current highlight unchanged");
+                return false;
+            }
+            previous = *location;
+            if (leg == 0) {
+                locations.push_back(*location);
+            }
+            else
+            if (*location != locations[static_cast<std::size_t>(steps - step - 1)]) {
+                result.error = QStringLiteral("reverse navigation did not restore the same match identity");
+                return false;
+            }
+            result.navigation_samples.push_back(QJsonObject{
+                {QStringLiteral("direction"), forward ? QStringLiteral("next") : QStringLiteral("previous")},
+                {QStringLiteral("leg"), leg},
+                {QStringLiteral("step"), step},
+                {QStringLiteral("from_ordinal"), ordinal_before},
+                {QStringLiteral("to_ordinal"), location->ordinal},
+                {QStringLiteral("elapsed_ns"), elapsed},
+                {QStringLiteral("viewport_before"), before->viewport.offset_from_tail},
+                {QStringLiteral("viewport_after"), after->viewport.offset_from_tail},
+                {QStringLiteral("publications"), static_cast<qint64>(generation_after - generation_before)},
+                {QStringLiteral("visible_search_spans"), static_cast<qint64>(after->search_match_spans.size())},
+                {QStringLiteral("coverage_search_spans"), after->row_coverage_snapshot
+                    ? static_cast<qint64>(after->row_coverage_snapshot->search_match_spans.size()) : 0},
+                {QStringLiteral("retained_line_id"), QString::number(location->retained_line_id)},
+                {QStringLiteral("content_generation"), QString::number(location->content_generation)},
+                {QStringLiteral("first_column"), location->first_column},
+            });
+        }
+    }
+    for (const auto& node : profiler.snapshot()) {
+        append_navigation_profile(result.navigation_profile, node);
+    }
+    return true;
+}
+
+Attempt_result run_attempt(const App_options& options, bool forward_first)
 {
     Attempt_result result;
     auto backend_owner = std::make_unique<Benchmark_backend>();
@@ -522,6 +671,10 @@ Attempt_result run_attempt(const App_options& options)
     dense.search_previous_ns =
         elapsed_nanoseconds(search_previous_start, steady_clock_t::now());
 
+    if (!measure_navigation(session, options.navigation_steps, forward_first, result)) {
+        return result;
+    }
+
     const steady_clock_t::time_point query_edit_start = steady_clock_t::now();
     session.set_search_query(QString::fromLatin1(k_dense_edited_query));
     const steady_clock_t::time_point query_edit_submission_end =
@@ -594,6 +747,7 @@ void print_usage()
         << "  --columns <n>             grid columns, default 80\n"
         << "  --published-lines <n>     lines emitted per measured leg, default 200\n"
         << "  --match-stride <n>        seeded lines between matches, default 97\n"
+        << "  --navigation-steps <n>    dense steps per direction, default 0 (disabled)\n"
         << "  --query <text>            literal search query, default needle\n"
         << "  --output <path>           write JSON report\n"
         << "  --validate-json           validate emitted JSON shape\n"
@@ -673,6 +827,7 @@ Parse_result parse_arguments(const QStringList& arguments)
         {QStringLiteral("--columns"),          8, 1000,    &result.options.columns},
         {QStringLiteral("--published-lines"),  1, 100000,  &result.options.published_lines},
         {QStringLiteral("--match-stride"),     1, 1000000, &result.options.match_stride},
+        {QStringLiteral("--navigation-steps"), 0, 100000,  &result.options.navigation_steps},
     };
 
     for (int i = 1; i < arguments.size(); ++i) {
@@ -829,6 +984,12 @@ QJsonObject attempt_json(const Attempt_result& attempt)
         object.insert(
             QStringLiteral("dense_result"),
             dense_result_probe_json(*attempt.dense_result));
+    }
+    if (!attempt.navigation_samples.isEmpty()) {
+        object.insert(QStringLiteral("navigation"), QJsonObject{
+            {QStringLiteral("samples"), attempt.navigation_samples},
+            {QStringLiteral("profile"), attempt.navigation_profile},
+        });
     }
     insert_optional_bytes(object, QStringLiteral("rss_pre_seed_bytes"),
         attempt.rss_pre_seed_bytes);
@@ -997,6 +1158,7 @@ QJsonObject make_options_json(const App_options& options)
     object.insert(QStringLiteral("scrollback_limit"), options.scrollback_limit);
     object.insert(QStringLiteral("published_lines"), options.published_lines);
     object.insert(QStringLiteral("match_stride"), options.match_stride);
+    object.insert(QStringLiteral("navigation_steps"), options.navigation_steps);
     object.insert(QStringLiteral("query"), options.query);
     object.insert(QStringLiteral("command_line"), options.command_line);
     return object;
@@ -1033,6 +1195,7 @@ QJsonObject make_root_json(
             QStringLiteral("scrollback_limit"),
             QStringLiteral("published_lines"),
             QStringLiteral("match_stride"),
+            QStringLiteral("navigation_steps"),
             QStringLiteral("query"),
         });
     comparison_contract.insert(
@@ -1077,6 +1240,16 @@ QJsonObject make_root_json(
                     {QStringLiteral("query"), QString::fromLatin1(k_dense_query)},
                     {QStringLiteral("edited_query"),
                         QString::fromLatin1(k_dense_edited_query)},
+                },
+            },
+            {
+                QStringLiteral("navigation"),
+                QJsonObject{
+                    {QStringLiteral("attempt_field"), QStringLiteral("navigation")},
+                    {QStringLiteral("enabled"), options.navigation_steps > 0},
+                    {QStringLiteral("endpoint"), QStringLiteral("session published snapshot; excludes draw and presentation")},
+                    {QStringLiteral("order"), QStringLiteral("alternating first direction by attempt; second leg retraces the same edges")},
+                    {QStringLiteral("profile"), QStringLiteral("inclusive and self scope times; enabled only in profiling builds")},
                 },
             },
         });
@@ -1177,6 +1350,13 @@ bool validate_json_output(
 
     for (int index = 0; index < attempts.size(); ++index) {
         const QJsonObject attempt = attempts[index].toObject();
+        if (options.navigation_steps > 0 &&
+            attempt.value(QStringLiteral("navigation")).toObject()
+                .value(QStringLiteral("samples")).toArray().size() != options.navigation_steps * 2)
+        {
+            *out_error = QStringLiteral("benchmark attempt %1 has incomplete navigation samples").arg(index);
+            return false;
+        }
         if (attempt.value(QStringLiteral("status")).toString() != QStringLiteral("ok")) {
             *out_error = QStringLiteral("benchmark attempt %1 failed").arg(index);
             return false;
@@ -1387,14 +1567,14 @@ int main(int argc, char** argv)
 
     bool warmup_ok = true;
     for (int i = 0; i < parse_result.options.warmup; ++i) {
-        warmup_ok = run_attempt(parse_result.options).ok && warmup_ok;
+        warmup_ok = run_attempt(parse_result.options, i % 2 == 0).ok && warmup_ok;
     }
 
     std::vector<Attempt_result> attempts;
     attempts.reserve(static_cast<std::size_t>(parse_result.options.iterations));
     bool ok = warmup_ok;
     for (int i = 0; i < parse_result.options.iterations; ++i) {
-        Attempt_result result = run_attempt(parse_result.options);
+        Attempt_result result = run_attempt(parse_result.options, i % 2 == 0);
         ok = ok && result.ok;
         attempts.push_back(std::move(result));
     }
