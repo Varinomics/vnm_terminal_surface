@@ -4,6 +4,7 @@
 #include "vnm_terminal/internal/qsg_atlas_font_bytes.h"
 #include "vnm_terminal/internal/qsg_atlas_warm_set.h"
 #include "vnm_terminal/internal/qt_grid_metrics_provider.h"
+#include "vnm_terminal/internal/render_snapshot.h"
 #include "vnm_terminal/internal/terminal_graphic_geometry.h"
 #include "vnm_terminal/internal/unicode_width.h"
 #include "vnm_terminal/internal/vnm_terminal_font.h"
@@ -4994,7 +4995,15 @@ private:
         const bool visual_bell_present =
             !render_frame.overlay_rects.empty();
 
-        summary.full_dirty_range_reupload       = result.frame_build.full_dirty_range;
+        // Canvas installations mark every row dirty, including unchanged text.
+        // Keep preparing each generation, but let the upload planners compare
+        // its complete instance data with the last submission on the same grid.
+        const bool compare_canvas_instances =
+            m_frame.canvas_frame_generation != 0U &&
+            m_frame.snapshot && m_committed_frame.snapshot &&
+            snapshots_share_row_identity_space(*m_frame.snapshot, *m_committed_frame.snapshot);
+        summary.full_dirty_range_reupload =
+            result.frame_build.full_dirty_range && !compare_canvas_instances;
         summary.public_projection_full_reupload =
             result.frame_build.public_projection_full_repaint;
         summary.scroll_full_reupload            = result.frame_build.scroll_full_repaint;
@@ -5066,7 +5075,8 @@ private:
             qsg_atlas_same_snapshot_publication(m_frame, m_committed_frame);
         commit.render_force_full_reupload =
             m_force_next_render_full_upload ||
-            (result.frame_build.full_repaint_fallback && !snapshot_already_committed);
+            (result.frame_build.full_repaint_fallback &&
+                !snapshot_already_committed && !compare_canvas_instances);
         commit.render_non_dirty_state_invalidation =
             selection_changed    ||
             preedit_changed      ||
@@ -7922,21 +7932,23 @@ Qsg_atlas_buffer_upload_planner::plan(
             summary.instance_bytes);
     };
 
-    const auto instance_bytes_changed = [&](int instance) {
+    const auto instance_bytes_changed = [&](int instance, int count = 1) {
         const int byte_offset = instance * summary.instance_bytes;
-        return std::memcmp(
+        return count > 0 && std::memcmp(
             previous + byte_offset,
             current + byte_offset,
-            static_cast<std::size_t>(summary.instance_bytes)) != 0;
+            static_cast<std::size_t>(count) * summary.instance_bytes) != 0;
     };
 
     const auto finalize_partial_upload = [&]() {
+        // Every slot outside the submitted ranges matched the committed bytes.
+        // Copy the resulting image once. Patching the shared QByteArray would
+        // first detach and copy the entire previous image, even for one row.
+        if (!plan.ranges.empty() || previous_byte_count != byte_count) {
+            commit.bytes = byte_count > 0 ? QByteArray(current, byte_count) : QByteArray();
+        }
         for (const Qsg_atlas_buffer_update_range& range : plan.ranges) {
             summary.uploaded_bytes += range.byte_count;
-            std::memcpy(
-                commit.bytes.data() + range.byte_offset,
-                current + range.byte_offset,
-                static_cast<std::size_t>(range.byte_count));
         }
         summary.partial_uploads = static_cast<int>(plan.ranges.size());
         summary.partial_upload  = !plan.ranges.empty();
@@ -7966,24 +7978,11 @@ Qsg_atlas_buffer_upload_planner::plan(
                     range.first_instance + range.instance_count,
                     first_instance,
                     common_instance_count);
-                bool range_changed = false;
-                for (int instance = first_instance;
-                    instance < last_instance;
-                    ++instance)
-                {
-                    if (!instance_bytes_changed(instance)) {
-                        continue;
-                    }
-
-                    range_changed = true;
-                    break;
-                }
-
-                if (range_changed) {
+                const int instance_count = last_instance - first_instance;
+                if (instance_bytes_changed(first_instance, instance_count)) {
                     append_upload_range(
                         first_instance * summary.instance_bytes,
-                        (last_instance - first_instance) *
-                            summary.instance_bytes);
+                        instance_count * summary.instance_bytes);
                 }
             }
         }
@@ -8077,10 +8076,6 @@ Qsg_atlas_buffer_upload_planner::plan(
         return plan;
     }
 
-    if (!plan.ranges.empty() || previous_byte_count != byte_count) {
-        commit.bytes =
-            byte_count > 0 ? QByteArray(input.bytes, byte_count) : QByteArray();
-    }
     finalize_partial_upload();
     return plan;
 }
