@@ -7378,6 +7378,65 @@ bool test_shader_package_variant_contract()
     return ok;
 }
 
+bool test_msdf_shader_package_variant_contract()
+{
+    QShader vertex;
+    QShader fragment;
+    if (!load_shader_package(":/vnm_terminal_surface/shaders/atlas_msdf_text.vert.qsb", vertex) ||
+        !load_shader_package(":/vnm_terminal_surface/shaders/atlas_msdf_text.frag.qsb", fragment))
+    {
+        return false;
+    }
+
+    const QShaderKey dxbc(QShader::DxbcShader, QShaderVersion(50));
+    bool ok = check(vertex.stage() == QShader::VertexStage && fragment.stage() == QShader::FragmentStage,
+        "the MSDF packages supply the expected shader stages");
+    for (const QShader* shader : {&vertex, &fragment}) {
+        const auto variants = shader->availableShaders();
+        ok &= check(shader->shader(dxbc).shader().startsWith(QByteArrayLiteral("DXBC")),
+            "MSDF text has precompiled Shader Model 5.0 bytecode for Direct3D");
+        ok &= check(
+            variants.contains(QShaderKey(QShader::SpirvShader, QShaderVersion(100))) &&
+            variants.contains(QShaderKey(QShader::MslShader,   QShaderVersion(12)))  &&
+            glsl_es_versions(*shader).contains(100)                                  &&
+            shader_has_glsl_desktop_variant(*shader, 120)                            &&
+            shader_has_glsl_desktop_variant(*shader, 150),
+            "MSDF text retains its Vulkan, Metal, GLES and desktop OpenGL targets");
+    }
+    ok &= check(shader_has_glsl_desktop_variant(vertex, 330),
+        "the MSDF vertex shader retains its desktop GLSL 330 target");
+
+    const auto has_uniform = [](const QShader& shader, int binding, const QByteArray& name) {
+        for (const auto& block : shader.description().uniformBlocks()) {
+            if (block.binding == binding && block.blockName == name) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto samplers = fragment.description().combinedImageSamplers();
+    ok &= check(
+        has_uniform(vertex,   0, QByteArrayLiteral("msdf_text_block")) &&
+        has_uniform(fragment, 0, QByteArrayLiteral("msdf_text_block")) &&
+        has_uniform(fragment, 2, QByteArrayLiteral("invert_block"))    &&
+        samplers.size() == 1                                           &&
+        samplers.front().binding == 1                                  &&
+        samplers.front().type == QShaderDescription::Sampler2D,
+        "MSDF reflection matches the renderer's uniform and atlas bindings");
+
+    // Both Direct3D backends use the selected shader key's register map.
+    // The pixel shader reads text from b1, the atlas from t0/s0 and inversion from b0.
+    const QShader::NativeResourceBindingMap vertex_bindings   = {{0, {0, -1}}};
+    const QShader::NativeResourceBindingMap fragment_bindings = {
+        {0, {1, -1}}, {1, {0, 0}}, {2, {0, -1}},
+    };
+    ok &= check(vertex.nativeResourceBindingMap(dxbc) == vertex_bindings,
+        "the MSDF vertex bytecode maps text uniforms to b0");
+    ok &= check(fragment.nativeResourceBindingMap(dxbc) == fragment_bindings,
+        "the MSDF pixel bytecode maps both uniform buffers and the atlas sampler");
+    return ok;
+}
+
 // The image fragment pairs with atlas_glyph.vert, so it carries the same GLES
 // target, and the desktop GLSL targets the glyph alpha fragment carries
 // (docs/qt_rendering_policy.md).
@@ -23749,6 +23808,7 @@ bool run_unit_tests()
     bool ok = true;
     ok &= test_repeated_grayscale_pixel_stability_contract();
     ok &= test_shader_package_variant_contract();
+    ok &= test_msdf_shader_package_variant_contract();
     ok &= test_image_shader_package_variant_contract();
     ok &= test_image_texture_cache();
     ok &= test_source_posture();
